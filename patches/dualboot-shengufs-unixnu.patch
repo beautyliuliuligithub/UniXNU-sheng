@@ -1,0 +1,322 @@
+From 1adff75ad3ce24eeac4503c21a639f5de451eff2 Mon Sep 17 00:00:00 2001
+From: UniXNU sheng Dev <noreply@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 00:36:36 +0800
+Subject: [PATCH] feat(ufs): prefer unixnu dual-boot GPT partition and support
+ native-ufs-partition
+
+---
+ NativeUfs.cpp        |  32 +++++++++---
+ RootLayout.h         | 116 ++++++++++++++++++++++++++++++++++++-------
+ tests/RootLayout.cpp |  47 ++++++++++++++++++
+ 3 files changed, 171 insertions(+), 24 deletions(-)
+
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index f40f0a9..4221cbc 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -3392,6 +3392,17 @@ static void mediaReportThread (void *, wait_result_t)
+   panic ("%s", gMediaReport);
+ }
+ 
++static const char *configuredRootPartition (char buf[36])
++{
++  buf[0] = '\0';
++  if (!PE_parse_boot_argn ("native-ufs-partition", buf, 36) &&
++      !PE_parse_boot_argn ("sheng-root-partition", buf, 36)) {
++    return nullptr;
++  }
++  buf[35] = '\0';
++  return buf[0] ? buf : nullptr;
++}
++
+ bool NativeUfs::start (IOService *provider)
+ {
+   unsigned probe = 0, rootMode = 0;
+@@ -3427,15 +3438,17 @@ bool NativeUfs::start (IOService *provider)
+     if (!hostBringUp (&why)) {
+       panic ("NATIVE_UFS root check: bring-up failed: %s", why);
+     }
++    char partBuf[36];
++    const char *requestedPart = configuredRootPartition (partBuf);
+     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
+-    if (!layout || !findRootLayout (layout, &why)) {
++    if (!layout || !findRootLayout (layout, &why, requestedPart)) {
+       panic ("NATIVE_UFS root check: %s", why);
+     }
+     panic ("NATIVE_UFS root check\n"
+-           "userdata first=%llx last=%llx\n"
++           "%s first=%llx last=%llx\n"
+            "block0 magic %08x %08x ext4magic=%04x ext4blocks=%u\n"
+            "manifest status=%u windows=%u",
+-           layout->userdataFirst, layout->userdataLast, layout->magic0, layout->magic1,
++           layout->partitionName, layout->userdataFirst, layout->userdataLast, layout->magic0, layout->magic1,
+            layout->ext4Magic, layout->ext4Blocks, layout->manifestStatus, layout->windows);
+   }
+   if (probe == 11) {
+@@ -3445,8 +3458,10 @@ bool NativeUfs::start (IOService *provider)
+     if (!hostBringUp (&why)) {
+       panic ("NATIVE_UFS root windows: bring-up failed: %s", why);
+     }
++    char partBuf[36];
++    const char *requestedPart = configuredRootPartition (partBuf);
+     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
+-    if (!layout || !findRootLayout (layout, &why)) {
++    if (!layout || !findRootLayout (layout, &why, requestedPart)) {
+       panic ("NATIVE_UFS root windows: %s", why);
+     }
+     uint32_t sig[4][2] = {};
+@@ -3522,8 +3537,10 @@ bool NativeUfs::startRoot (IOService *provider)
+     return false;
+   }
+   native_ufs_root_step = 2;
++  char partBuf[36];
++  const char *requestedPart = configuredRootPartition (partBuf);
+   RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
+-  if (!layout || !findRootLayout (layout, &why)) {
++  if (!layout || !findRootLayout (layout, &why, requestedPart)) {
+     rootDiagnosticFailure (layout ? why : "root layout allocation failed");
+     IOLog ("NativeUfs: root layout failed: %s\n", why);
+     if (layout) IOFree (layout, sizeof (RootLayout));
+@@ -3532,11 +3549,14 @@ bool NativeUfs::startRoot (IOService *provider)
+   native_ufs_root_step = 3;
+   if (layout->manifestStatus != 0) {
+     rootDiagnosticFailure ("root manifest rejected");
+-    IOLog ("NativeUfs: no valid root manifest in userdata (status %u, magic %08x %08x)\n",
++    IOLog ("NativeUfs: no valid root manifest in %s (status %u, magic %08x %08x)\n",
++           layout->partitionName[0] ? layout->partitionName : "userdata",
+            layout->manifestStatus, layout->magic0, layout->magic1);
+     IOFree (layout, sizeof (RootLayout));
+     return false;
+   }
++  IOLog ("NativeUfs: selected root GPT partition '%s' (lba 0x%llx..0x%llx)\n",
++         layout->partitionName, layout->userdataFirst, layout->userdataLast);
+   gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
+                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
+   gRootObjects = layout->objects;
+diff --git a/RootLayout.h b/RootLayout.h
+index 82851d6..2f2952e 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -10,7 +10,8 @@ struct RootWindow {
+ };
+ 
+ struct RootLayout {
+-  uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0
++  uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0 (of selected root partition)
++  char partitionName[36];                 // matched GPT UTF-16LE ASCII name ("unixnu", "userdata", or explicit override)
+   uint64_t imageBytes;                    // size of the flashed root image from the manifest (0 when none)
+   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
+   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
+@@ -56,12 +57,50 @@ static bool rootEntryUsed (const uint8_t *entry)
+   return used != 0;
+ }
+ 
+-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
+-// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+-static bool findRootLayout (RootLayout *layout, const char **why)
++// GPT partition names carry 36 UTF-16LE code units at bytes 56..127 (up to 35 printable ASCII chars + NUL).
++static bool rootValidPartitionName (const char *name, size_t *outLen)
++{
++  if (!name || !name[0]) return false;
++  size_t len = 0;
++  while (name[len]) {
++    const uint8_t ch = static_cast<uint8_t> (name[len]);
++    if (ch < 0x20U || ch > 0x7eU || len >= 35U) return false;
++    ++len;
++  }
++  *outLen = len;
++  return true;
++}
++
++static bool rootEntryMatchesName (const uint8_t *entry, const char *wanted, size_t len)
++{
++  for (size_t c = 0; c <= len; ++c) {
++    const uint8_t ch = c < len ? static_cast<uint8_t> (wanted[c]) : 0U;
++    if (entry[56 + 2 * c] != ch || entry[57 + 2 * c] != 0U) return false;
++  }
++  return true;
++}
++
++static void rootCopyName (char dst[36], const char *src, size_t len)
++{
++  for (size_t i = 0; i < len && i < 35U; ++i) dst[i] = src[i];
++  dst[len < 35U ? len : 35U] = '\0';
++}
++
++// Find the target root partition in LUN 0's primary GPT (4096-byte sectors), then read the
++// manifest at its first block. Read-only.
++// - If requestedPartition is non-empty, strictly matches only that exact GPT partition name (zero fallback).
++// - Otherwise prefers a dedicated dual-boot "unixnu" GPT partition when present so Android's "userdata"
++//   stays untouched, falling back to "userdata" on single-OS layouts.
++static bool findRootLayout (RootLayout *layout, const char **why, const char *requestedPartition = nullptr)
+ {
+   gRootDiagnostic.stage = "GPT header";
+   bzero (layout, sizeof (*layout));
++  size_t explicitLen = 0;
++  const bool hasExplicit = requestedPartition != nullptr && requestedPartition[0] != '\0';
++  if (hasExplicit && !rootValidPartitionName (requestedPartition, &explicitLen)) {
++    *why = "bad root partition name";
++    return false;
++  }
+   if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
+     *why = "GPT header read";
+     return false;
+@@ -105,8 +144,10 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
+-  bool found = false;
++  bool explicitFound = false, unixnuFound = false, userdataFound = false;
++  uint64_t explicitFirst = 0, explicitLast = 0;
++  uint64_t unixnuFirst = 0, unixnuLast = 0;
++  uint64_t udFirst = 0, udLast = 0;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+     if (!rootEntryUsed (entry)) continue;
+@@ -122,22 +163,61 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+         return false;
+       }
+     }
+-    bool match = true;
+-    for (unsigned c = 0; c < sizeof (wanted); c++) {
+-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
+-        match = false;
+-        break;
++    if (hasExplicit) {
++      if (rootEntryMatchesName (entry, requestedPartition, explicitLen)) {
++        if (explicitFound) {
++          *why = (explicitLen == 8U && rootEntryMatchesName (entry, "userdata", 8U))
++                     ? "duplicate userdata partition"
++                     : "duplicate root partition";
++          return false;
++        }
++        explicitFirst = entryFirst;
++        explicitLast = entryLast;
++        explicitFound = true;
+       }
+-    }
+-    if (match) {
+-      if (found) {
+-        *why = "duplicate userdata partition";
+-        return false;
++    } else {
++      if (rootEntryMatchesName (entry, "unixnu", 6U)) {
++        if (unixnuFound) {
++          *why = "duplicate unixnu partition";
++          return false;
++        }
++        unixnuFirst = entryFirst;
++        unixnuLast = entryLast;
++        unixnuFound = true;
++      } else if (rootEntryMatchesName (entry, "userdata", 8U)) {
++        if (userdataFound) {
++          *why = "duplicate userdata partition";
++          return false;
++        }
++        udFirst = entryFirst;
++        udLast = entryLast;
++        userdataFound = true;
+       }
+-      layout->userdataFirst = le64 (entry + 32);
+-      layout->userdataLast = le64 (entry + 40);
++    }
++  }
++  bool found = false;
++  if (hasExplicit) {
++    if (explicitFound) {
++      layout->userdataFirst = explicitFirst;
++      layout->userdataLast = explicitLast;
++      rootCopyName (layout->partitionName, requestedPartition, explicitLen);
+       found = true;
++    } else {
++      *why = (explicitLen == 8U && !memcmp (requestedPartition, "userdata", 8U))
++                 ? "no userdata partition"
++                 : "no requested root partition";
++      return false;
+     }
++  } else if (unixnuFound) {
++    layout->userdataFirst = unixnuFirst;
++    layout->userdataLast = unixnuLast;
++    rootCopyName (layout->partitionName, "unixnu", 6U);
++    found = true;
++  } else if (userdataFound) {
++    layout->userdataFirst = udFirst;
++    layout->userdataLast = udLast;
++    rootCopyName (layout->partitionName, "userdata", 8U);
++    found = true;
+   }
+   if (!found || layout->userdataLast < layout->userdataFirst) {
+     *why = "no userdata partition";
+diff --git a/tests/RootLayout.cpp b/tests/RootLayout.cpp
+index 37fc89d..fe8e8d3 100644
+--- a/tests/RootLayout.cpp
++++ b/tests/RootLayout.cpp
+@@ -14,10 +14,12 @@ constexpr unsigned kDataMax=131072;
+ static UfsRootDiagnostics gRootDiagnostic;
+ static uint8_t header[4096],entries[16384],manifest[4096];
+ static uint64_t userdata=8;
++static bool forbidLba8Read=false;
+ static unsigned reads;
+ static bool failRead;
+ static IOReturn hostRead4k(uint8_t,uint64_t lba,uint32_t blocks,void *out) {
+   ++reads; if(failRead) return 1;
++  if(forbidLba8Read && lba==8) { assert(false && "Android userdata LBA 8 must never be touched when unixnu is selected"); }
+   if(lba==1 && blocks==1) memcpy(out,header,4096);
+   else if(lba==2 && blocks<=4) memcpy(out,entries,blocks*4096);
+   else if(lba==userdata && blocks==1) memcpy(out,manifest,4096);
+@@ -105,6 +107,51 @@ int main(int argc,char **argv) {
+   expect([&]{put32(manifest+8,2);put32(manifest+12,3);object(2,"OS",40960,4096);},true,5);        // name taken
+   expect([&]{put32(manifest+8,2);put32(manifest+12,9);},true,2);
+   expect([&]{put32(manifest+8,2);put32(manifest+12,3);object(2,"OS.vroot",40960,4096);put32(manifest+24+256+48,512);},true,7);
++  // Dual-boot / runtime GPT partition selection checks:
++  // 1) Dual-boot layout ("userdata" at LBA 8..300 + "unixnu" at LBA 301..506): auto-selects "unixnu" without touching LBA 8.
++  {
++    fixture();
++    put64(entries+40,300); // shrink userdata to 8..300
++    uint8_t *ux=entries+128;
++    ux[0]=2;ux[16]=3;put64(ux+32,301);put64(ux+40,506);
++    for(unsigned i=0;i<6;++i)ux[56+2*i]="unixnu"[i];
++    userdata=301;forbidLba8Read=true;checksums();
++    RootLayout layout;const char *why=nullptr;
++    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0);
++    assert(layout.userdataFirst==301 && layout.userdataLast==506 && !strcmp(layout.partitionName,"unixnu"));
++    // Explicit override back to "userdata" or to custom tri-boot partition works strictly without cross-fallback:
++    assert(!findRootLayout(&layout,&why,"unixnu_ios") && !strcmp(why,"no requested root partition"));
++    forbidLba8Read=false;
++    // Duplicate "unixnu" rejected:
++    memcpy(entries+256,ux,128);put64(ux+40,400);put64(entries+256+32,401);checksums();
++    assert(!findRootLayout(&layout,&why) && !strcmp(why,"duplicate unixnu partition"));
++  }
++  // 2) Single-OS layout ("userdata" only) with explicit "unixnu" request must strictly refuse rather than touching Android userdata:
++  {
++    fixture();
++    RootLayout layout;const char *why=nullptr;
++    assert(findRootLayout(&layout,&why) && !strcmp(layout.partitionName,"userdata"));
++    forbidLba8Read=true;
++    assert(!findRootLayout(&layout,&why,"unixnu") && !strcmp(why,"no requested root partition"));
++    assert(!findRootLayout(&layout,&why,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") && !strcmp(why,"bad root partition name"));
++    assert(!findRootLayout(&layout,&why,"bad\x7fname") && !strcmp(why,"bad root partition name"));
++    forbidLba8Read=false;
++  }
++  // 3) Tri-boot custom named partition ("unixnu_macos"):
++  {
++    fixture();
++    put64(entries+40,250);
++    uint8_t *ux=entries+128;ux[0]=2;ux[16]=3;put64(ux+32,251);put64(ux+40,380);
++    for(unsigned i=0;i<6;++i)ux[56+2*i]="unixnu"[i];
++    uint8_t *um=entries+256;um[0]=3;um[16]=4;put64(um+32,381);put64(um+40,506);
++    const char *cname="unixnu_macos";
++    for(unsigned i=0;cname[i];++i)um[56+2*i]=uint8_t(cname[i]);
++    userdata=381;forbidLba8Read=true;checksums();
++    RootLayout layout;const char *why=nullptr;
++    assert(findRootLayout(&layout,&why,"unixnu_macos") && layout.manifestStatus==0);
++    assert(layout.userdataFirst==381 && layout.userdataLast==506 && !strcmp(layout.partitionName,"unixnu_macos"));
++    forbidLba8Read=false;
++  }
+   // Bounded mutation pass checks parser memory safety, not semantic correctness.
+   for(unsigned i=0;i<2048;++i) {
+     fixture(); unsigned at=(i*313)%4064;manifest[at]^=uint8_t(1+(i%255));checksums();
+-- 
+2.56.0.windows.3
+

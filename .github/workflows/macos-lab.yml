@@ -1,6 +1,9 @@
 name: sheng macOS lab
 
 on:
+  push:
+    branches:
+      - feat/sheng-macos-dualboot-80g
   workflow_dispatch:
     inputs:
       core_ref:
@@ -16,11 +19,11 @@ on:
         description: UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)
         type: choice
         options: ["all", "8gb", "12gb", "16gb"]
-        default: "all"
+        default: "12gb"
       root_storage:
         description: Build the userdata root image
         type: boolean
-        default: true
+        default: false
       export_build_inputs:
         description: Export cached XNU objects and the SDK for a local build
         type: boolean
@@ -34,7 +37,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-lab-${{ github.ref }}-${{ inputs.export_build_inputs && 'inputs' || 'images' }}-${{ inputs.page_size }}
+  group: macos-lab-${{ github.ref }}-${{ inputs.export_build_inputs && 'inputs' || 'images' }}-${{ inputs.page_size || '16k' }}
   cancel-in-progress: false
 
 jobs:
@@ -61,7 +64,7 @@ jobs:
         env:
           INPUT_CORE_REF: ${{ inputs.core_ref }}
           BRANCH_NAME: ${{ github.ref_name }}
-          PAGE_SIZE: ${{ inputs.page_size }}
+          PAGE_SIZE: ${{ inputs.page_size || '16k' }}
         run: |
           resolve_ref() {
             local repo="$1"
@@ -93,6 +96,10 @@ jobs:
         with:
           path: device
           submodules: recursive
+      - name: Apply ShengUfs dual-boot unixnu partition patch
+        run: |
+          git -C device/drivers/ShengUfs apply --check "$GITHUB_WORKSPACE/device/patches/dualboot-shengufs-unixnu.patch"
+          git -C device/drivers/ShengUfs apply "$GITHUB_WORKSPACE/device/patches/dualboot-shengufs-unixnu.patch"
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
@@ -110,7 +117,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/uefi-sheng
-          ref: 5ab39e04dc2a06476681588376efde1631f2bb33
+          ref: 39e7a6ea91b80941cdf9e1dafaad7264909c2d06
           path: uefi-sheng
           submodules: false
       - uses: actions/setup-python@v5
@@ -139,8 +146,8 @@ jobs:
         id: build-cache
         uses: actions/cache/restore@v4
         with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-
+          key: sheng-macos27-nativemetal-v2-80g-${{ inputs.page_size || '16k' }}-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: sheng-macos27-nativemetal-v2-80g-${{ inputs.page_size || '16k' }}-${{ runner.os }}-
           path: |
             UniXNU/out/feeds
             NativeMetal/target
@@ -187,7 +194,7 @@ jobs:
       - name: Identify kernel SDK cache
         id: kernel-sdk
         env:
-          PAGE_SIZE: ${{ inputs.page_size }}
+          PAGE_SIZE: ${{ inputs.page_size || '16k' }}
         run: |
           python3 - <<'PYTHON'
           import hashlib, os, subprocess
@@ -219,10 +226,13 @@ jobs:
         env:
           DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
           UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          WANT_ROOT: ${{ inputs.root_storage == true }}
         run: |
+          export UNIXNU_UNIQUE_CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID:-00000001}"
+          export UNIXNU_LAB_PASSWORD="${UNIXNU_LAB_PASSWORD:-password}"
           ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
           ./unixnu fetch --os macos-27
-          if [ '${{ inputs.root_storage }}' = true ]; then
+          if [ "$WANT_ROOT" = true ]; then
             python3 ../device/scripts/prepare-macos-install.py
           else
             python3 ../device/scripts/prepare-macos-install.py --reuse-policies
@@ -232,16 +242,30 @@ jobs:
         id: build-images
         working-directory: device
         run: |
+          export UNIXNU_UNIQUE_CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID:-00000001}"
+          export UNIXNU_LAB_PASSWORD="${UNIXNU_LAB_PASSWORD:-password}"
           scripts/package.sh \
             --os macos-27 \
-            --page-size "${{ inputs.page_size }}" \
-            --ram "${{ inputs.ram }}" \
+            --page-size "${{ inputs.page_size || '16k' }}" \
+            --ram "${{ inputs.ram || '12gb' }}" \
             --gpu-backend native \
             --unixnu ../UniXNU \
             --uefi ../uefi-sheng
 
+      - name: Upload boot-12gb fastboot bundle early
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-27-boot-${{ inputs.page_size || '16k' }}
+          compression-level: 0
+          retention-days: 1
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/boot/boot*.img
+            ${{ steps.refs.outputs.work_dir }}/payload/payload.img
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/package.manifest.json
+
       - name: Build root storage
-        if: inputs.root_storage
+        if: ${{ inputs.root_storage == true }}
         working-directory: UniXNU
         run: |
           python3 - <<'PY'
@@ -259,20 +283,21 @@ jobs:
 
       - name: Stage device artifacts
         env:
-          BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
+          BUILD_ROOT_STORAGE: ${{ inputs.root_storage == true }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
           mkdir -p artifacts
-          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
+          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/package.manifest.json" artifacts/
           [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
           if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
+            rm -rf UniXNU/out/ipsw
             cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
-            zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+            zstd -T0 -3 --sparse --rm "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
           fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-${{ inputs.page_size }}
+          name: sheng-macos-27-${{ inputs.page_size || '16k' }}
           path: artifacts/
           compression-level: 0
           retention-days: 1
@@ -280,7 +305,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: build-logs-${{ inputs.page_size }}
+          name: build-logs-${{ inputs.page_size || '16k' }}
           path: |
             UniXNU/out/sheng/*/*/logs/*.log
             UniXNU/out/sheng/*/*/tree/build/native-metal/*.log
@@ -292,7 +317,7 @@ jobs:
         if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
+          key: sheng-macos27-nativemetal-v2-80g-${{ inputs.page_size || '16k' }}-${{ runner.os }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
             NativeMetal/target

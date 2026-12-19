@@ -1325,8 +1325,7 @@ public:
                 const uint32_t bm2 = word(kRequestMasks + 8);
                 if (!surfaces[1] && !surfaces[2] && !surfaces[3] && width && height && optsOk &&
                     word(kRequestDims) == width && word(kRequestDims + 4) == height &&
-                    (native_legacy_blank_state(bm0, bm1, bm2) ||
-                     native_legacy_background_only_state(bm0, bm1, bm2))) {
+                    native_legacy_blank_state(bm0, bm1, bm2)) {
                     reason = 0;
                     accepted = true;
                 }
