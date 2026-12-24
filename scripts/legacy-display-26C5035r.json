@@ -2005,6 +2005,7 @@
  "bindings": {
   "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": "0xfffffe000ac244b4",
   "__ZN25IOMobileFramebufferLegacyD2Ev": "0xfffffe000ac244ec",
+  "__ZN25IOMobileFramebufferLegacy13setPropertiesEP8OSObject": "0xfffffe000ac2baec",
   "__ZN25IOMobileFramebufferLegacy10gMetaClassE": "0xfffffe000cc2cdf0",
   "__ZTV25IOMobileFramebufferLegacy": "0xfffffe00086232b8",
   "_native_legacy_surface_descriptor": "0xfffffe000aee2648",
