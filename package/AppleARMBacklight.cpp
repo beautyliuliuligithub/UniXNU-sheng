@@ -815,6 +815,11 @@ extern "C" void sheng_backlight_set_als(int32_t nits_16_16) {
     ShengBacklight::applyAls(nits_16_16);
 }
 
+// Satisfy GopFramebuffer 06b3fbf weak_import PAC references on arm64e.kernel link.
+extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t) { return kIOReturnUnsupported; }
+extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t) { return kIOReturnUnsupported; }
+extern "C" IOReturn sheng_backlight_set_level(int32_t) { return kIOReturnUnsupported; }
+
 extern "C" uint64_t sheng_als_now_ms(void) {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
