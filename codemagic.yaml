@@ -298,9 +298,9 @@ workflows:
 
           echo "=== Non-regression check: macos-27 alias MUST still resolve to macos-27.3-26C5035r ==="
           ./unixnu defconfig sheng_macos_defconfig -D "$CM_BUILD_DIR" --os macos-27
-          STATUS_26C5035R=$(./unixnu status --json -D "$CM_BUILD_DIR" --os macos-27)
-          echo "$STATUS_26C5035R" | tee "$CM_BUILD_DIR/artifacts/status_26C5035r_nonregression.json"
-          echo "$STATUS_26C5035R" | grep -q 'macos-27.3-26C5035r'
+          ./unixnu status --json -D "$CM_BUILD_DIR" --os macos-27 > "$CM_BUILD_DIR/artifacts/status_26C5035r_nonregression.json"
+          grep -q 'macos-27.3-26C5035r' "$CM_BUILD_DIR/artifacts/status_26C5035r_nonregression.json"
+          echo "Non-regression OK: --os macos-27 resolved to macos-27.3-26C5035r"
 
           echo "=== Configure & fetch independent macos-27.3.1-26C91 profile ==="
           ./unixnu defconfig sheng_macos_defconfig -D "$CM_BUILD_DIR" --os macos-27.3.1-26C91
