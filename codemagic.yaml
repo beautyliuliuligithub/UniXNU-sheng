@@ -22,6 +22,7 @@ workflows:
       vars:
         HOMEBREW_NO_AUTO_UPDATE: "1"
         UNIXNU_IPSW_JOBS: "16"
+        UNIXNU_DATA_VOLUME_UUID: "76A13F11-F58F-4E4E-809F-18D04FA03BDA"
         APPLY_NATIVEMETAL_TURBO: "0"
     cache:
       cache_paths:
@@ -29,6 +30,9 @@ workflows:
         - $CM_BUILD_DIR/NativeMetal/target
         - $CM_BUILD_DIR/.cache/firmware
         - $CM_BUILD_DIR/drivers/Ath12kWifi/deps
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/native-metal
         - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
         - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
         - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
@@ -173,6 +177,44 @@ workflows:
           cd "$CM_BUILD_DIR/UniXNU"
           ./unixnu defconfig sheng_macos_defconfig -D "$CM_BUILD_DIR" --os macos-27
           ./unixnu fetch --os macos-27
+          # Ensure runtime/data.dbr carries our existing on-device 61 GiB Data volume UUID so upgrades mount existing Data seamlessly.
+          python3 - "$CM_BUILD_DIR" "$UNIXNU_DATA_VOLUME_UUID" "$UNIXNU_LAB_PASSWORD" <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          device = Path(sys.argv[1]).resolve()
+          pinned_uuid = sys.argv[2].strip().upper()
+          password = sys.argv[3]
+          root = device / 'UniXNU'
+          sys.path.insert(0, str(root / 'scripts'))
+          from unixnu.cli import parser as cli_parser, prepare
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.runtime import seed_uuid
+          ctx = Context(cli_parser().parse_args(['build', 'kernel', '-D', str(device), '--os', 'macos-27']))
+          prepare(ctx, ['kernel'])
+          runtime = ctx.work / 'runtime'
+          runtime.mkdir(parents=True, exist_ok=True)
+          seed = runtime / 'data.dbr'
+          if seed.is_file():
+              cur = seed_uuid(ctx.tree, seed)
+              if cur == pinned_uuid:
+                  print(f'Reusing cached data.dbr with exact UUID {cur}')
+                  raise SystemExit(0)
+              print(f'Cached data.dbr UUID {cur} != {pinned_uuid}; regenerating with --volume-uuid')
+              seed.unlink()
+          os_img = Ipsw(ctx).disk_image('OS')
+          subprocess.run([
+              'sudo', sys.executable, str(root / 'scripts/make-macos-data-seed.py'),
+              str(os_img), str(seed),
+              '--gib', str(ctx.board['payload']['runtime']['data_gib']),
+              '--skip-setup', '--user-stdin', '--auto-login',
+              '--volume-uuid', pinned_uuid,
+          ], input=json.dumps({'name': 'unixnu', 'password': password}).encode(), check=True)
+          subprocess.run(['sudo', 'chown', str(os.getuid()), str(seed)], check=True)
+          got = seed_uuid(ctx.tree, seed)
+          assert got == pinned_uuid, f'Expected {pinned_uuid}, got {got}'
+          print(f'Created data.dbr with exact pinned UUID {got}')
+          PY
           python3 "$CM_BUILD_DIR/scripts/prepare-macos-install.py" --reuse-policies
 
       - name: Build 12GB boot image
@@ -200,12 +242,14 @@ workflows:
           if [ -f "$WORK_DIR/runtime/data.dbr" ]; then
             cp "$WORK_DIR/runtime/data.dbr" "$CM_BUILD_DIR/artifacts/"
           fi
-          python3 - "$CM_BUILD_DIR/artifacts" <<'PY'
+          python3 - "$CM_BUILD_DIR/artifacts" "$UNIXNU_DATA_VOLUME_UUID" <<'PY'
           import hashlib, json, pathlib, sys
           art = pathlib.Path(sys.argv[1])
+          expected_uuid = sys.argv[2].strip().upper()
           m = json.loads((art / 'package.manifest.json').read_text(encoding='utf-8'))
           uuid = m.get('runtime', {}).get('data_volume_uuid')
           print('data_volume_uuid:', uuid)
+          assert uuid == expected_uuid, f'UUID mismatch: {uuid} != {expected_uuid}'
           dbr = art / 'data.dbr'
           if dbr.exists():
               print('data.dbr sha256:', hashlib.sha256(dbr.read_bytes()).hexdigest())
@@ -227,6 +271,7 @@ workflows:
       vars:
         HOMEBREW_NO_AUTO_UPDATE: "1"
         UNIXNU_IPSW_JOBS: "16"
+        UNIXNU_DATA_VOLUME_UUID: "76A13F11-F58F-4E4E-809F-18D04FA03BDA"
         APPLY_NATIVEMETAL_TURBO: "1"
     cache:
       cache_paths:
@@ -234,6 +279,9 @@ workflows:
         - $CM_BUILD_DIR/NativeMetal/target
         - $CM_BUILD_DIR/.cache/firmware
         - $CM_BUILD_DIR/drivers/Ath12kWifi/deps
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/native-metal
         - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
         - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
         - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
@@ -378,6 +426,44 @@ workflows:
           cd "$CM_BUILD_DIR/UniXNU"
           ./unixnu defconfig sheng_macos_defconfig -D "$CM_BUILD_DIR" --os macos-27
           ./unixnu fetch --os macos-27
+          # Ensure runtime/data.dbr carries our existing on-device 61 GiB Data volume UUID so upgrades mount existing Data seamlessly.
+          python3 - "$CM_BUILD_DIR" "$UNIXNU_DATA_VOLUME_UUID" "$UNIXNU_LAB_PASSWORD" <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          device = Path(sys.argv[1]).resolve()
+          pinned_uuid = sys.argv[2].strip().upper()
+          password = sys.argv[3]
+          root = device / 'UniXNU'
+          sys.path.insert(0, str(root / 'scripts'))
+          from unixnu.cli import parser as cli_parser, prepare
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.runtime import seed_uuid
+          ctx = Context(cli_parser().parse_args(['build', 'kernel', '-D', str(device), '--os', 'macos-27']))
+          prepare(ctx, ['kernel'])
+          runtime = ctx.work / 'runtime'
+          runtime.mkdir(parents=True, exist_ok=True)
+          seed = runtime / 'data.dbr'
+          if seed.is_file():
+              cur = seed_uuid(ctx.tree, seed)
+              if cur == pinned_uuid:
+                  print(f'Reusing cached data.dbr with exact UUID {cur}')
+                  raise SystemExit(0)
+              print(f'Cached data.dbr UUID {cur} != {pinned_uuid}; regenerating with --volume-uuid')
+              seed.unlink()
+          os_img = Ipsw(ctx).disk_image('OS')
+          subprocess.run([
+              'sudo', sys.executable, str(root / 'scripts/make-macos-data-seed.py'),
+              str(os_img), str(seed),
+              '--gib', str(ctx.board['payload']['runtime']['data_gib']),
+              '--skip-setup', '--user-stdin', '--auto-login',
+              '--volume-uuid', pinned_uuid,
+          ], input=json.dumps({'name': 'unixnu', 'password': password}).encode(), check=True)
+          subprocess.run(['sudo', 'chown', str(os.getuid()), str(seed)], check=True)
+          got = seed_uuid(ctx.tree, seed)
+          assert got == pinned_uuid, f'Expected {pinned_uuid}, got {got}'
+          print(f'Created data.dbr with exact pinned UUID {got}')
+          PY
           python3 "$CM_BUILD_DIR/scripts/prepare-macos-install.py" --reuse-policies
 
       - name: Build 12GB GPU Turbo boot image
@@ -405,12 +491,14 @@ workflows:
           if [ -f "$WORK_DIR/runtime/data.dbr" ]; then
             cp "$WORK_DIR/runtime/data.dbr" "$CM_BUILD_DIR/artifacts/"
           fi
-          python3 - "$CM_BUILD_DIR/artifacts" <<'PY'
+          python3 - "$CM_BUILD_DIR/artifacts" "$UNIXNU_DATA_VOLUME_UUID" <<'PY'
           import hashlib, json, pathlib, sys
           art = pathlib.Path(sys.argv[1])
+          expected_uuid = sys.argv[2].strip().upper()
           m = json.loads((art / 'package.manifest.json').read_text(encoding='utf-8'))
           uuid = m.get('runtime', {}).get('data_volume_uuid')
           print('data_volume_uuid:', uuid)
+          assert uuid == expected_uuid, f'UUID mismatch: {uuid} != {expected_uuid}'
           dbr = art / 'data.dbr'
           if dbr.exists():
               print('data.dbr sha256:', hashlib.sha256(dbr.read_bytes()).hexdigest())
