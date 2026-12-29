@@ -117,11 +117,14 @@ workflows:
             echo "Restored preserved NativeMetal/target cache"
           fi
 
+          # package.sh compiles NativeMetal from UniXNU/drivers/NativeMetal (git submodule inside UniXNU).
+          NM_REAL_DIR="$CM_BUILD_DIR/UniXNU/drivers/NativeMetal"
+          [ -d "$NM_REAL_DIR/.git" ] || [ -f "$NM_REAL_DIR/.git" ] || { echo "Missing UniXNU/drivers/NativeMetal submodule!" >&2; exit 1; }
           if [ "${APPLY_NATIVEMETAL_TURBO:-0}" = "1" ]; then
-            echo "=== Applying NativeMetal #134 (VALU ir3_nosalu) + #152 (IR3 mem LRU cache) on top of $PIN_NATIVEMETAL ==="
+            echo "=== Applying NativeMetal #134 (VALU ir3_nosalu) + #152 (IR3 mem LRU cache) to ACTUAL compiled submodule: $NM_REAL_DIR ==="
             (
               set -euo pipefail
-              cd "$CM_BUILD_DIR/NativeMetal"
+              cd "$NM_REAL_DIR"
               curl -fsSL --retry 3 --retry-delay 5 https://github.com/UniXNU/NativeMetal/pull/134.patch -o /tmp/nm134.patch
               curl -fsSL --retry 3 --retry-delay 5 https://github.com/UniXNU/NativeMetal/pull/152.patch -o /tmp/nm152.patch
               git apply --check /tmp/nm134.patch
@@ -131,15 +134,15 @@ workflows:
               python3 -c 'import pathlib; f=pathlib.Path("objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"); s=f.read_text(encoding="utf-8"); adds=[h for h in ("#include <iterator>","#include <list>") if h not in s]; anchor="#include <deque>\n"; assert anchor in s; f.write_text(s.replace(anchor, anchor+"\n".join(adds)+"\n", 1) if adds else s, encoding="utf-8"); print("Added STL headers:", adds)'
               git diff --stat
             ) || {
-              echo "WARNING: NativeMetal #134/#152 overlay failed; falling back cleanly to pinned v1.1.1 NativeMetal ($PIN_NATIVEMETAL)"
-              git -C "$CM_BUILD_DIR/NativeMetal" checkout -- .
-              git -C "$CM_BUILD_DIR/NativeMetal" clean -fd
+              echo "ERROR: NativeMetal #134/#152 overlay failed on $NM_REAL_DIR" >&2
+              exit 1
             }
           fi
-          # Force clean rebuild of NativeMetal dylib outputs while keeping Cargo target cache warm
-          rm -rf "$CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/native-metal"
-          echo "NativeMetal HEAD: $(git -C "$CM_BUILD_DIR/NativeMetal" rev-parse HEAD)"
-          git -C "$CM_BUILD_DIR/NativeMetal" status --short
+          # Force clean rebuild of NativeMetal dylib outputs (both native-metal and native-metal-v2-work / plugin)
+          rm -rf "$CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/native-metal"                  "$CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/native-metal-v2-work"                  "$CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/native-metal-plugin-macos27"
+          echo "Compiled NativeMetal submodule ($NM_REAL_DIR) HEAD: $(git -C "$NM_REAL_DIR" rev-parse HEAD)"
+          git -C "$NM_REAL_DIR" status --short
+          echo "Resolved QcomIris submodule (drivers/QcomIris) HEAD: $(git -C "$CM_BUILD_DIR/drivers/QcomIris" rev-parse HEAD)"
 
       - name: Select Xcode and install build tools
         script: |
@@ -300,6 +303,32 @@ workflows:
               print('data.dbr sha256:', hashlib.sha256(dbr.read_bytes()).hexdigest())
           for img in sorted(art.glob('boot*.img')):
               print(f'{img.name}: {img.stat().st_size} B, sha256={hashlib.sha256(img.read_bytes()).hexdigest()}')
+          # Mandatory binary provenance gate: verify actual compiled revisions & NGPUADD2 Mach-O strings
+          import os, struct, zlib
+          revs = m.get('revisions', {})
+          print('revisions driver:NativeMetal =', revs.get('driver:NativeMetal'))
+          print('revisions driver:QcomIris    =', revs.get('driver:QcomIris'))
+          pdata = (art / 'payload.img').read_bytes()
+          assert b'native-ufs-partition=unixnu' in pdata, 'Missing dual-boot partition arg in payload'
+          assert b',WindowServer' in pdata, 'Missing v1.1.1 WindowServer vmm-hide in payload'
+          if os.environ.get('APPLY_NATIVEMETAL_TURBO') == '1':
+              idx = pdata.find(b'NGPUADD2')
+              assert idx >= 0, 'Missing NGPUADD2 container in payload.img'
+              ga = pdata[idx:idx+32*1024*1024]
+              pos = 0; c134 = 0; c152 = 0
+              while True:
+                  i = ga.find(b'\x78\xda', pos)
+                  if i < 0: break
+                  try:
+                      dec = zlib.decompress(ga[i:])
+                      c134 += dec.count(b'NM_AIR_CS_NOSALU') + dec.count(b'NM_AIR_FS_NOSALU')
+                      c152 += dec.count(b'NMV2AirMemCache') + dec.count(b'nm_v2_air_mem_cache')
+                  except Exception:
+                      pass
+                  pos = i + 2
+              print(f'NGPUADD2 binary audit: #134_hits={c134}, #152_hits={c152}')
+              assert c134 > 0, 'PROVENANCE FAIL: NativeMetal #134 missing from compiled NGPUADD2!'
+              assert c152 > 0, 'PROVENANCE FAIL: NativeMetal #152 missing from compiled NGPUADD2!'
           PY
           ls -lh "$CM_BUILD_DIR/artifacts"
     artifacts:
