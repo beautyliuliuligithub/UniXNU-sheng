@@ -1004,7 +1004,8 @@ if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDar
         uvc_spec.loader.exec_module(uvc_mod)
         input_objects += uvc_mod.build_virtual_uvc(
             DEVICE, ROOT, CAM, abi['kernelcache_sha256'], compile_cpp,
-            TRIPLE, sdk, llvm, slide, object_symbols, object_vtable, discriminator, require
+            TRIPLE, sdk, llvm, slide, object_symbols, object_vtable, discriminator, require,
+            build=BUILD
         )
         HAS_UVC = True
         print('Camera: SM8550 Titan 780 CAMSS + pure-kernel Virtual UVC 1.1 (default on; cam=0 disables)')
