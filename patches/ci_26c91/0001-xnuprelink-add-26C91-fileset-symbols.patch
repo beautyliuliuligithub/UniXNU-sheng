@@ -1,0 +1,78 @@
+From 8ec84dd3d65cf73b208223e3af1ff1b54169c7fa Mon Sep 17 00:00:00 2001
+From: UniXNU Contributor <unixnu-dev@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:41:01 +0800
+Subject: [PATCH] feat(fileset): add macOS 27.3.1 (26C91) reviewed AMFI and
+ FairPlayIOKit symbol sites
+
+---
+ fixtures/fileset-26C91-symbols.json | 25 +++++++++++++++++++++++++
+ test_fileset_emit.py                | 21 +++++++++++++++++++++
+ 2 files changed, 46 insertions(+)
+ create mode 100644 fixtures/fileset-26C91-symbols.json
+
+diff --git a/fixtures/fileset-26C91-symbols.json b/fixtures/fileset-26C91-symbols.json
+new file mode 100644
+index 0000000..f656ecc
+--- /dev/null
++++ b/fixtures/fileset-26C91-symbols.json
+@@ -0,0 +1,25 @@
++{
++ "inputs": {
++  "kernelcache_sha256": "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87",
++  "entry": "com.apple.kernel"
++ },
++ "sites": [
++  {
++   "site": "0xfffffe00081d8820",
++   "native_symbol": "_unixnu_kernel_stack_shift",
++   "evidence": "macOS 27.3.1 (26C91) AppleMobileFileIntegrity GOT slot for PAGE_SHIFT_CONST (read by _CEElementIterate 0xfffffe000985d02c), bound to _unixnu_kernel_stack_shift."
++  },
++  {
++   "site": "0xfffffe000846eb40",
++   "native_symbol": "_ipc_kernel_map",
++   "addend": 4,
++   "evidence": "macOS 27.3.1 (26C91) com.apple.driver.FairPlayIOKit constant table entry pointing to _ipc_kernel_map + 4 (0xfffffe0007e9f5a4)."
++  },
++  {
++   "site": "0xfffffe000846f200",
++   "native_symbol": "_kernel_map",
++   "addend": 4,
++   "evidence": "macOS 27.3.1 (26C91) com.apple.driver.FairPlayIOKit constant table entry pointing to _kernel_map + 4 (0xfffffe0007f2ccec)."
++  }
++ ]
++}
+diff --git a/test_fileset_emit.py b/test_fileset_emit.py
+index 13362f0..1cd9d71 100644
+--- a/test_fileset_emit.py
++++ b/test_fileset_emit.py
+@@ -242,6 +242,27 @@ class FilesetEmitTests(unittest.TestCase):
+         self.assertEqual(sites[0xfffffe000846a860 + slide], 0xfffffff0071e1188 + 4)
+         self.assertEqual(sites[0xfffffe000846af20 + slide], 0xfffffff0071f2f38 + 4)
+ 
++    def test_reviewed_sites_pins_26c91_amfi_and_fairplay_slots(self):
++        from fileset_emit import reviewed_sites
++
++        class DummyNative:
++            def symbols(self):
++                return {
++                    0xfffffff007100000: ['_unixnu_kernel_stack_shift'],
++                    0xfffffff0071e1188: ['_ipc_kernel_map'],
++                    0xfffffff0071f2f38: ['_kernel_map'],
++                }
++
++        inputs = {
++            'kernelcache_sha256': '0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87',
++            'entry': 'com.apple.kernel',
++        }
++        slide = 0x1f000000000
++        sites = reviewed_sites(inputs, DummyNative(), slide)
++        self.assertEqual(sites[0xfffffe00081d8820 + slide], 0xfffffff007100000)
++        self.assertEqual(sites[0xfffffe000846eb40 + slide], 0xfffffff0071e1188 + 4)
++        self.assertEqual(sites[0xfffffe000846f200 + slide], 0xfffffff0071f2f38 + 4)
++
+ 
+ if __name__ == '__main__':
+     unittest.main()
+-- 
+2.34.1
+
