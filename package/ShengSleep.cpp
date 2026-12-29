@@ -54,6 +54,8 @@ extern "C" void sheng_backlight_reconcile_wake(uint32_t wake_gen) __attribute__(
 extern "C" void sheng_keyboard_blank_changed(void) __attribute__((weak_import));                 // KeyboardProbe.cpp
 extern "C" void sheng_dp_sleep_quiesce(void) __attribute__((weak_import));                // ShengDp.cpp
 extern "C" void sheng_dp_sleep_wake(void) __attribute__((weak_import));                   // ShengDp.cpp
+extern "C" void sheng_video_sleep_quiesce(void) __attribute__((weak_import));             // VideoProbe.cpp
+extern "C" void sheng_als_hid_sleep_quiesce(void) __attribute__((weak_import));           // ShengAlsHidService.cpp
 // Forward-declare hidden weak defaults defined at bottom of this file (after sleepWake()) so
 // source-order checks comparing sheng_dp_sleep_quiesce() against sheng_display_standby_sleep_quiesce()
 // observe the sleep sequence order. Strong definitions override automatically at link time.
@@ -72,6 +74,8 @@ extern "C" {
 volatile int32_t sheng_sleep_stats[8];
 // 1 between kIOMessageSystemWillSleep and kIOMessageSystemHasPoweredOn/WillNotSleep so board governor threads quiesce MMIO/RPMh/HFI.
 volatile uint32_t sheng_system_sleeping;
+// Bitmask (SHENG_SLEEP_Q_*) of subsystems quiesced on the most recent kIOMessageSystemWillSleep.
+volatile uint32_t sheng_sleep_quiesce_mask;
 }
 
 namespace {
@@ -228,14 +232,19 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
                                                   __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
             }
         }
-        if (sheng_audio_sleep_quiesce) sheng_audio_sleep_quiesce();
-        if (sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();
-        if (sheng_gpu_sleep_quiesce) sheng_gpu_sleep_quiesce();
-        if (sheng_cpufreq_sleep_quiesce) sheng_cpufreq_sleep_quiesce();
-        if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
-        if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
-        if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
+        uint32_t qmask = 0u;
+        if (sheng_als_hid_sleep_quiesce) { sheng_als_hid_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_ALS; }
+        if (sheng_audio_sleep_quiesce) { sheng_audio_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_AUDIO; }
+        if (sheng_bt_sleep_quiesce) { sheng_bt_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_BT; }
+        if (sheng_gpu_sleep_quiesce) { sheng_gpu_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_GPU; }
+        if (sheng_cpufreq_sleep_quiesce) { sheng_cpufreq_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_CPUFREQ; }
+        if (sheng_video_sleep_quiesce) { sheng_video_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_VIDEO; }
+        if (sheng_wifi_awdl_sleep_quiesce) { sheng_wifi_awdl_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_AWDL; }
+        if (sheng_wifi_sleep_radio) { sheng_wifi_sleep_radio(1); qmask |= SHENG_SLEEP_Q_WIFI; }
+        if (sheng_dp_sleep_quiesce) { sheng_dp_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_DP; }
         sheng_display_standby_sleep_quiesce_gen(sleepGen);
+        qmask |= SHENG_SLEEP_Q_DISPLAY;
+        __atomic_store_n(&sheng_sleep_quiesce_mask, qmask, __ATOMIC_RELEASE);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
         IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s\n", gLidClosedAtSleep ? "closed" : "open",

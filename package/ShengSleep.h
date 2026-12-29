@@ -156,7 +156,34 @@ static inline int sheng_sleep_should_request_user_active(
     return 0;
 }
 
-// Decide whether prepare() must keep the lid armed level-high and preserve pending lid status.
+    // Suppresses spurious empty-port USB/UCSI power-change wake requests during system sleep
+    // (analogous to empty Type-C DRP role toggling). A confirmed cable plug with wake_on_ac=1
+    // (ucsi_disconnected == 0 && power_change == 1) is preserved.
+    static inline int sheng_sleep_should_suppress_usb_wake(
+        int power_change,
+        int system_sleeping,
+        int ucsi_disconnected,
+        int wake_on_ac)
+    {
+        if (!system_sleeping) return 0;
+        if (ucsi_disconnected) return 1;
+        if (power_change == 2 && !wake_on_ac) return 1;
+        return 0;
+    }
+
+    // Quiesce completion bitmask recorded into sheng_sleep_quiesce_mask on kIOMessageSystemWillSleep.
+    #define SHENG_SLEEP_Q_AUDIO   (1u << 0)
+    #define SHENG_SLEEP_Q_BT      (1u << 1)
+    #define SHENG_SLEEP_Q_GPU     (1u << 2)
+    #define SHENG_SLEEP_Q_CPUFREQ (1u << 3)
+    #define SHENG_SLEEP_Q_AWDL    (1u << 4)
+    #define SHENG_SLEEP_Q_WIFI    (1u << 5)
+    #define SHENG_SLEEP_Q_DP      (1u << 6)
+    #define SHENG_SLEEP_Q_DISPLAY (1u << 7)
+    #define SHENG_SLEEP_Q_VIDEO   (1u << 8)
+    #define SHENG_SLEEP_Q_ALS     (1u << 9)
+
+    // Decide whether prepare() must keep the lid armed level-high and preserve pending lid status.
 static inline int sheng_sleep_pending_open_wake(
     uint32_t active_sleep_gen,
     uint32_t pending_intent_gen,

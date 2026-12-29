@@ -20,9 +20,10 @@
 #include "ShengAlsHidCore.h"
 
 // [0] stage (0=off, 1=started, <0=err), [1] reports_in, [2] events_dispatched, [3] copy_events,
-// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] reserved
+// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] sleep_suppressed
 extern "C" {
 volatile int32_t native_als_hid_stats[8];
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 }
 
 class ShengAlsHidService;
@@ -69,8 +70,21 @@ class ShengAlsHidService : public IOHIDEventService {
         if (self) self->flushPending();
     }
 
+    static uint32_t sleepingFlag() {
+        return (&sheng_system_sleeping != nullptr)
+                   ? __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)
+                   : 0u;
+    }
+
     void flushPending() {
         if (!stateLock) return;
+        if (!sheng_als_hid_should_dispatch(sleepingFlag())) {
+            IOLockLock(stateLock);
+            pendingValid = false;
+            IOLockUnlock(stateLock);
+            native_als_hid_stats[7] = native_als_hid_stats[7] + 1;
+            return;
+        }
         uint32_t mlux = 0u;
         bool valid = false;
         IOLockLock(stateLock);
@@ -227,12 +241,25 @@ public:
 
     void onLuxSample(uint32_t mlux) {
         if (!stateLock || !dispatchTimer) return;
+        if (!sheng_als_hid_should_dispatch(sleepingFlag())) {
+            native_als_hid_stats[7] = native_als_hid_stats[7] + 1;
+            return;
+        }
         IOLockLock(stateLock);
         pendingMlux = mlux;
         pendingValid = true;
         IOLockUnlock(stateLock);
         native_als_hid_stats[1] = native_als_hid_stats[1] + 1;
         dispatchTimer->setTimeoutUS(1);
+    }
+
+    void quiesceForSleep() {
+        if (dispatchTimer) dispatchTimer->cancelTimeout();
+        if (stateLock) {
+            IOLockLock(stateLock);
+            pendingValid = false;
+            IOLockUnlock(stateLock);
+        }
     }
 };
 
@@ -249,4 +276,9 @@ extern "C" int sheng_als_hid_active(void) {
 extern "C" void sheng_als_hid_report_lux(uint32_t mlux) {
     ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_ACQUIRE);
     if (svc) svc->onLuxSample(mlux);
+}
+
+extern "C" void sheng_als_hid_sleep_quiesce(void) {
+    ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_ACQUIRE);
+    if (svc) svc->quiesceForSleep();
 }

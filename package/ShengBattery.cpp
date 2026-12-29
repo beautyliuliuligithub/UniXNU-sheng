@@ -37,6 +37,7 @@ extern "C" {
 #include "ShengChargeAuth.h"
 #include "ShengChargeThermal.h"
 #include "ShengPowerPolicy.h"
+#include "ShengSleep.h"
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
 }
@@ -864,7 +865,11 @@ class ShengBattery : public IOPMPowerSource {
             const int wakeOnAc = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_AC) ? 1 : 0;
             const int panelOff = (&native_legacy_panel_off &&
                                   __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
-            if (sheng_battmgr_should_request_user_active(change, wakeOnAc, panelOff)) {
+            const int ucsiEmpty = ucsiExplicitlyDisconnected() ? 1 : 0;
+            if (sheng_sleep_should_suppress_usb_wake(change, systemSleeping ? 1 : 0, ucsiEmpty, wakeOnAc)) {
+                IOLog("sheng battery: power %s suppressed during sleep (ucsi_empty=%d wake_on_ac=%d)\n",
+                      change == BmPowerConnected ? "connected" : "disconnected", ucsiEmpty, wakeOnAc);
+            } else if (sheng_battmgr_should_request_user_active(change, wakeOnAc, panelOff)) {
                 if (IOPMrootDomain *root = IOService::getPMRootDomain())
                     root->requestUserActive(this, change == BmPowerConnected ? "sheng power connected" : "sheng power disconnected");
                 IOLog("sheng battery: power %s, user activity requested\n", change == BmPowerConnected ? "connected" : "disconnected");

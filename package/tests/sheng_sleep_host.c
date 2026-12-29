@@ -201,6 +201,23 @@ static void sleep_gen_and_lid_intent(void)
     CHECK(sheng_sleep_state_active(smax) == 0xffffffffu && sheng_sleep_state_intent(smax) == 0xffffffffu);
 }
 
+static void empty_usb_phantom_wake_suppressed(void)
+{
+    // Awake: never suppress normal cable connect/disconnect user activity.
+    CHECK(sheng_sleep_should_suppress_usb_wake(1, 0, 1, 1) == 0);
+    CHECK(sheng_sleep_should_suppress_usb_wake(2, 0, 1, 0) == 0);
+    // Sleeping + UCSI confirms port is empty (OnePlus #787 analog): suppress even when WakeOnAC=1.
+    CHECK(sheng_sleep_should_suppress_usb_wake(1, 1, 1, 1) == 1);
+    CHECK(sheng_sleep_should_suppress_usb_wake(2, 1, 1, 1) == 1);
+    // Sleeping + genuine cable attach (ucsi_disconnected=0, BmPowerConnected=1, WakeOnAC=1): allow wake.
+    CHECK(sheng_sleep_should_suppress_usb_wake(1, 1, 0, 1) == 0);
+    // Sleeping + disconnect with WakeOnAC=0: suppress.
+    CHECK(sheng_sleep_should_suppress_usb_wake(2, 1, 0, 0) == 1);
+    // Quiesce bitmask covers both ALS and Video hooks without colliding with existing bits.
+    CHECK((SHENG_SLEEP_Q_VIDEO & SHENG_SLEEP_Q_ALS) == 0u);
+    CHECK((SHENG_SLEEP_Q_VIDEO & SHENG_SLEEP_Q_DISPLAY) == 0u);
+}
+
 int main(void)
 {
     tlmm_keep_only_lid();
@@ -221,6 +238,7 @@ int main(void)
     woke_by_names();
     lid_status_cleared_open_or_closed();
     sleep_gen_and_lid_intent();
+    empty_usb_phantom_wake_suppressed();
     printf("%u checks\n", checks);
     return 0;
 }
