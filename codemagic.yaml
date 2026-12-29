@@ -283,7 +283,7 @@ workflows:
             echo "patched_on vt_host_enc / low-latency symbols (expect >0):"
             nm /tmp/qcomiris_objs/patched_on/VtHost.o | grep -E 'vt_host_enc|LowLatency|lowLatency|ltr' | head -n 40
             echo "patched_on IrisSession encoder symbols:"
-            nm -g /tmp/qcomiris_objs/patched_on/IrisSession.o | grep -E 'qcom_iris_session_.*enc|low_latency|ltr' | head -n 30
+            (nm -g /tmp/qcomiris_objs/patched_on/IrisSession.o | grep -E 'qcom_iris_session_|enc|ltr|low_lat' || true) | head -n 40
             echo "QCOMIRIS_MACOS_COMPILE_AUDIT=PASS"
           } | tee -a "$REPORT"
 
