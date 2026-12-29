@@ -329,25 +329,29 @@ workflows:
                   pos = i + 2
               print(f'NGPUADD2 binary audit: #134_getenv_hits={c134}, #152_raw_str_hits={c152}')
               assert c134 > 0, 'PROVENANCE FAIL: NativeMetal #134 missing from compiled NGPUADD2!'
-              import subprocess
-              bundle_bins = list(pathlib.Path(os.environ['CM_BUILD_DIR'], 'UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build').rglob('NativeAdrenoMetalV2'))
-              bundle_bins = [b for b in bundle_bins if b.is_file() and b.stat().st_size > 100000]
-              assert bundle_bins, 'PROVENANCE FAIL: built NativeAdrenoMetalV2 Mach-O binary not found!'
-              nm_hits = []
-              for bb in bundle_bins:
-                  out_nm = subprocess.run(['nm', '-a', str(bb)], capture_output=True, text=True).stdout
-                  hits = [ln for ln in out_nm.splitlines() if 'nm_v2_air_mem_cache' in ln or 'NMV2AirMemCache' in ln]
-                  print(f'nm {bb.name} ({bb.stat().st_size} B, sha256={hashlib.sha256(bb.read_bytes()).hexdigest()[:16]}): #152_sym_hits={len(hits)}')
-                  for h in hits[:10]:
-                      print('  SYM:', h)
-                  nm_hits.extend(hits)
-              assert len(nm_hits) > 0 or c152 > 0, 'PROVENANCE FAIL: NativeMetal #152 (NMV2AirMemCache / nm_v2_air_mem_cache) NOT found in compiled NativeAdrenoMetalV2 symbols!'
-              # Save audit report into artifacts/
+              build_root = pathlib.Path(os.environ['CM_BUILD_DIR'], 'UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build')
+              map_files = list(build_root.rglob('NativeAdrenoMetal.map'))
+              bundle_bins = [b for b in build_root.rglob('NativeAdrenoMetal') if b.is_file() and b.stat().st_size > 1000000]
+              assert map_files, f'PROVENANCE FAIL: pre-strip NativeAdrenoMetal.map not found under {build_root}!'
+              assert bundle_bins, f'PROVENANCE FAIL: built NativeAdrenoMetal Mach-O binary not found under {build_root}!'
+              map_hits = []
+              for mf in map_files:
+                  lines = mf.read_text(encoding='latin1', errors='replace').splitlines()
+                  hits = [ln for ln in lines if 'nm_v2_air_mem_cache' in ln or 'NMV2AirMemCache' in ln]
+                  print(f'linker map {mf.name} ({mf.stat().st_size} B): #152_map_hits={len(hits)}')
+                  for h in hits[:15]:
+                      print('  MAP:', h)
+                  map_hits.extend(hits)
+              assert len(map_hits) > 0, 'PROVENANCE FAIL: NativeMetal #152 (NMV2AirMemCache / nm_v2_air_mem_cache) NOT found in pre-strip NativeAdrenoMetal.map!'
+              bin_sha = hashlib.sha256(bundle_bins[0].read_bytes()).hexdigest()
+              print(f'NativeAdrenoMetal Mach-O: {bundle_bins[0]} ({bundle_bins[0].stat().st_size} B, sha256={bin_sha})')
               (art / 'nativemetal_provenance_audit.txt').write_text(
                   f'driver:NativeMetal={revs.get("driver:NativeMetal")}\n'
                   f'driver:QcomIris={revs.get("driver:QcomIris")}\n'
+                  f'NativeAdrenoMetal_size={bundle_bins[0].stat().st_size}\n'
+                  f'NativeAdrenoMetal_sha256={bin_sha}\n'
                   f'NGPUADD2_#134_hits={c134}\n'
-                  f'MachO_#152_sym_hits={len(nm_hits)}\n' + '\n'.join(nm_hits[:40]) + '\n',
+                  f'LinkMap_#152_sym_hits={len(map_hits)}\n' + '\n'.join(map_hits[:40]) + '\n',
                   encoding='utf-8',
               )
           PY
