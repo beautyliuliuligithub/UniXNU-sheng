@@ -1,0 +1,537 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Consolidated Round 3 macOS Apple Silicon (Xcode 26.6) verification CI workflow.
+# Temporary CI branch ONLY (codemagic/r3-verify-all); NEVER merged into upstream PRs.
+#
+# Verifies on real macOS M2 Apple Clang / arm64e XNU / XnuPrelink:
+#   0. Fail-fast apply_verified_overlay.py corrupt-patch negative control
+#   1. Pillar A: QcomIris v12 (9e49611c + LLRC, eadf6ad2) tools/check.sh + strict -Wunused-function + TSan, #191 v3 verifier
+#   2. Pillar B: QcomDwc3#8, #388 Deep-Sleep, #385 Charging Apple Clang host suites + arm64e XNU/XnuPrelink
+#                dual kernel.macho link (UNIXNU_QCOM_IRIS_ENABLE_ENCODER=0 vs =1) + #385 arm64e kernel compile
+#   3. Pillar C: P2 GPU NativeMetal@2ff51c48 (#155) vs +#157 vs +#157+#152 (strictly NO #134)
+
+workflows:
+  sheng-r3-verify-all:
+    name: Sheng Round 3 M2 Apple Clang, arm64e Dual-Kernel & P2 GPU Audit
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 26.6
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        UNIXNU_IPSW_JOBS: "16"
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/UniXNU/out/feeds
+        - $CM_BUILD_DIR/NativeMetal/target
+        - $CM_BUILD_DIR/.cache/firmware
+        - $CM_BUILD_DIR/drivers/Ath12kWifi/deps
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
+        - $CM_BUILD_DIR/UniXNU/build/mesa-tu-macos27
+        - $CM_BUILD_DIR/UniXNU/.cache/mesa-work
+    scripts:
+      - name: 0. Fail-fast negative control, SHA-256 manifest & verified overlays
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+
+          echo "=== Negative control: apply_verified_overlay.py MUST abort non-zero on corrupt patch ==="
+          rm -rf /tmp/neg_overlay_repo /tmp/neg_corrupt.patch /tmp/00_failfast_neg_ctrl.log /tmp/01_patch_manifest.sha256
+          git init -q /tmp/neg_overlay_repo
+          echo "hello" > /tmp/neg_overlay_repo/a.txt
+          git -C /tmp/neg_overlay_repo add a.txt
+          git -C /tmp/neg_overlay_repo -c user.name=ci -c user.email=ci@local commit -q -m init
+          NEG_BASE=$(git -C /tmp/neg_overlay_repo rev-parse HEAD)
+          printf 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ a/a.txt\n@@ -1 +1 @@\n-WRONG_CONTEXT\n+corrupt\n' > /tmp/neg_corrupt.patch
+          CORRUPT_SHA=$(shasum -a 256 /tmp/neg_corrupt.patch | awk '{print $1}')
+          set +e
+          python3 "$CM_BUILD_DIR/tools/apply_verified_overlay.py" \
+            --repo /tmp/neg_overlay_repo \
+            --expect-base-sha "$NEG_BASE" \
+            --patch "/tmp/neg_corrupt.patch=$CORRUPT_SHA" > /tmp/00_failfast_neg_ctrl.log 2>&1
+          NEG_RC=$?
+          set -e
+          if [ "$NEG_RC" -eq 0 ]; then
+            echo "FATAL: corrupt-patch negative control unexpectedly succeeded!" >&2
+            exit 1
+          fi
+          echo "NEG_CTRL_CORRUPT_PATCH_ABORT=PASS (exit=$NEG_RC)" | tee -a /tmp/00_failfast_neg_ctrl.log
+          rm -rf /tmp/neg_overlay_repo /tmp/neg_corrupt.patch
+
+          echo "=== Verifying pinned patch SHA-256 manifest ==="
+          shasum -a 256 -c "$CM_BUILD_DIR/patches/ci_r3_verify/SHA256SUMS" | tee /tmp/01_patch_manifest.sha256
+
+          sha_of() {
+            awk -v p="$1" '$2==p{print $1}' "$CM_BUILD_DIR/patches/ci_r3_verify/SHA256SUMS"
+          }
+          SHA_385=$(sha_of "patches/ci_r3_verify/385_charging.patch")
+          SHA_DWC3=$(sha_of "patches/ci_r3_verify/qcomdwc3_sleep_v5.patch")
+          SHA_DS=$(sha_of "patches/ci_r3_verify/sheng_deepsleep_v7.patch")
+          SHA_191=$(sha_of "patches/ci_r3_verify/sheng_iris_enc_v3.patch")
+          SHA_QI=$(sha_of "patches/ci_r3_verify/qcomiris_r3_v12.patch")
+
+          echo "=== Verifying base parent commit is UniXNU-sheng v1.1.2 (d08f67e1) ==="
+          SHENG_CI_HEAD=$(git rev-parse HEAD)
+          SHENG_PARENT=$(git rev-parse HEAD~1)
+          if [ "$SHENG_PARENT" != "d08f67e108e3a123ad42b42c308fbc417da20951" ]; then
+            echo "FATAL: expected HEAD~1=d08f67e108e3a123ad42b42c308fbc417da20951, got $SHENG_PARENT" >&2
+            exit 1
+          fi
+
+          echo "=== Staging isolated #385 Charging tree (/tmp/sheng_385 on d08f67e1) ==="
+          rm -rf /tmp/sheng_385 /tmp/overlay_385.json /tmp/overlay_sheng_main.json
+          git clone --shared "$CM_BUILD_DIR" /tmp/sheng_385
+          git -C /tmp/sheng_385 checkout --force d08f67e108e3a123ad42b42c308fbc417da20951
+          python3 "$CM_BUILD_DIR/tools/apply_verified_overlay.py" \
+            --repo /tmp/sheng_385 \
+            --expect-base-sha d08f67e108e3a123ad42b42c308fbc417da20951 \
+            --patch "$CM_BUILD_DIR/patches/ci_r3_verify/385_charging.patch=$SHA_385" \
+            --manifest-out /tmp/overlay_385.json
+
+          echo "=== Applying verified #388 + #191 overlays to clean CM_BUILD_DIR ==="
+          for cdir in UniXNU NativeMetal .cache; do
+            if [ -e "$CM_BUILD_DIR/$cdir" ]; then
+              rm -rf "/tmp/cm_hide_$cdir"
+              mv "$CM_BUILD_DIR/$cdir" "/tmp/cm_hide_$cdir"
+            fi
+          done
+          python3 "$CM_BUILD_DIR/tools/apply_verified_overlay.py" \
+            --repo "$CM_BUILD_DIR" \
+            --expect-base-sha "$SHENG_CI_HEAD" \
+            --patch "$CM_BUILD_DIR/patches/ci_r3_verify/sheng_deepsleep_v7.patch=$SHA_DS" \
+            --patch "$CM_BUILD_DIR/patches/ci_r3_verify/sheng_iris_enc_v3.patch=$SHA_191" \
+            --manifest-out /tmp/overlay_sheng_main.json
+          for cdir in UniXNU NativeMetal .cache; do
+            if [ -e "/tmp/cm_hide_$cdir" ]; then
+              mv "/tmp/cm_hide_$cdir" "$CM_BUILD_DIR/$cdir"
+            fi
+          done
+
+          mkdir -p "$CM_BUILD_DIR/artifacts"
+          mv /tmp/00_failfast_neg_ctrl.log /tmp/01_patch_manifest.sha256 /tmp/overlay_385.json /tmp/overlay_sheng_main.json "$CM_BUILD_DIR/artifacts/"
+
+          echo "=== Initializing board submodules ==="
+          git submodule update --init --recursive
+
+          echo "=== Syncing UniXNU@114d5fa7 (preserving cached feeds/xnu/mesa) ==="
+          PIN_UNIXNU="114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197"
+          PIN_NM="2ff51c48d99817a3ae586108388e8a3af4cd219b"
+          for sub in out build .cache; do
+            if [ -d "$CM_BUILD_DIR/UniXNU/$sub" ]; then
+              rm -rf "/tmp/cm_preserve_unixnu_$sub"
+              mv "$CM_BUILD_DIR/UniXNU/$sub" "/tmp/cm_preserve_unixnu_$sub"
+            fi
+          done
+          if [ -d "$CM_BUILD_DIR/UniXNU/.git" ]; then
+            git -C "$CM_BUILD_DIR/UniXNU" fetch origin "$PIN_UNIXNU" || git -C "$CM_BUILD_DIR/UniXNU" fetch origin
+            git -C "$CM_BUILD_DIR/UniXNU" checkout --force "$PIN_UNIXNU"
+          else
+            rm -rf "$CM_BUILD_DIR/UniXNU"
+            git clone --filter=blob:none https://github.com/UniXNU/UniXNU.git "$CM_BUILD_DIR/UniXNU"
+            git -C "$CM_BUILD_DIR/UniXNU" checkout --force "$PIN_UNIXNU"
+          fi
+          git -C "$CM_BUILD_DIR/UniXNU" submodule update --init --recursive
+          for sub in out build .cache; do
+            if [ -d "/tmp/cm_preserve_unixnu_$sub" ]; then
+              rm -rf "$CM_BUILD_DIR/UniXNU/$sub"
+              mv "/tmp/cm_preserve_unixnu_$sub" "$CM_BUILD_DIR/UniXNU/$sub"
+            fi
+          done
+          GOT_UNIXNU=$(git -C "$CM_BUILD_DIR/UniXNU" rev-parse HEAD)
+          GOT_NM=$(git -C "$CM_BUILD_DIR/UniXNU/drivers/NativeMetal" rev-parse HEAD)
+          if [ "$GOT_UNIXNU" != "$PIN_UNIXNU" ]; then echo "FATAL: UniXNU SHA mismatch: $GOT_UNIXNU" >&2; exit 1; fi
+          if [ "$GOT_NM" != "$PIN_NM" ]; then echo "FATAL: NativeMetal SHA mismatch: $GOT_NM" >&2; exit 1; fi
+
+          echo "=== Applying verified overlays to QcomDwc3 (7a21e1b4) and QcomIris (9e49611c) ==="
+          git -C "$CM_BUILD_DIR/drivers/QcomDwc3" fetch origin main
+          git -C "$CM_BUILD_DIR/drivers/QcomDwc3" checkout --force 7a21e1b48442ff8db3d055eef04764955649837f
+          python3 "$CM_BUILD_DIR/tools/apply_verified_overlay.py" \
+            --repo "$CM_BUILD_DIR/drivers/QcomDwc3" \
+            --expect-base-sha 7a21e1b48442ff8db3d055eef04764955649837f \
+            --patch "$CM_BUILD_DIR/patches/ci_r3_verify/qcomdwc3_sleep_v5.patch=$SHA_DWC3" \
+            --manifest-out "$CM_BUILD_DIR/artifacts/overlay_qcomdwc3.json"
+
+          git -C "$CM_BUILD_DIR/drivers/QcomIris" fetch origin night/integration
+          git -C "$CM_BUILD_DIR/drivers/QcomIris" checkout --force 9e49611cda42a54b230c1a0475ae2a04e20a8404
+          python3 "$CM_BUILD_DIR/tools/apply_verified_overlay.py" \
+            --repo "$CM_BUILD_DIR/drivers/QcomIris" \
+            --expect-base-sha 9e49611cda42a54b230c1a0475ae2a04e20a8404 \
+            --patch "$CM_BUILD_DIR/patches/ci_r3_verify/qcomiris_r3_v12.patch=$SHA_QI" \
+            --manifest-out "$CM_BUILD_DIR/artifacts/overlay_qcomiris.json"
+
+      - name: 1. Select Xcode 26.6 and install build tools
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          XCODE_DEV=""
+          for cand in /Applications/Xcode-26.6.app /Applications/Xcode_26.6.app; do
+            if [ -d "$cand/Contents/Developer" ]; then
+              XCODE_DEV="$cand/Contents/Developer"
+              break
+            fi
+          done
+          if [ -z "$XCODE_DEV" ]; then
+            LATEST_26=$(ls -d /Applications/Xcode[-_]26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          if [ -z "$XCODE_DEV" ]; then echo "No usable Xcode found" >&2; exit 1; fi
+          export DEVELOPER_DIR="$XCODE_DEV"
+          echo "export DEVELOPER_DIR='$XCODE_DEV'" >> "$CM_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+          brew install dtc llvm lld cmake mtools ninja meson bison pkgconf unifdef openssl@3 zstd glslang python@3.14
+
+          IPSW_VERSION="3.1.763"
+          mkdir -p "$HOME/.local/bin" /tmp/ipsw-dl
+          curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors \
+            "https://github.com/blacktop/ipsw/releases/download/v${IPSW_VERSION}/ipsw_${IPSW_VERSION}_macOS_arm64.tar.gz" \
+            -o /tmp/ipsw.tar.gz
+          tar -xzf /tmp/ipsw.tar.gz -C /tmp/ipsw-dl
+          IPSW_BIN="$(find /tmp/ipsw-dl -type f -name ipsw | head -n 1)"
+          if [ -z "$IPSW_BIN" ]; then echo "ipsw binary not found" >&2; exit 1; fi
+          install -m 0755 "$IPSW_BIN" "$HOME/.local/bin/ipsw"
+          "$HOME/.local/bin/ipsw" version
+
+          RUST_CHANNEL="stable"
+          TC_FILE="$CM_BUILD_DIR/UniXNU/drivers/NativeMetal/rust-toolchain.toml"
+          if [ -f "$TC_FILE" ]; then
+            PARSED=$(/opt/homebrew/opt/python@3.14/bin/python3 - "$TC_FILE" <<'PY'
+          import tomllib, sys
+          from pathlib import Path
+          tc = tomllib.loads(Path(sys.argv[1]).read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal \
+            --default-toolchain "$RUST_CHANNEL" --component rust-src
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo --version
+          rustc --version
+          rustup component list --installed | grep -q '^rust-src'
+
+      - name: 2. Pillar A - QcomIris v12 Apple Clang tools/check.sh + strict -Wunused-function + TSan & #191 verifier
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          cd "$CM_BUILD_DIR"
+
+          echo "=== QcomIris v12 official tools/check.sh (Apple Clang ASan+UBSan, ON & OFF) ==="
+          ARM_SMMU_4K_DIR="$CM_BUILD_DIR/UniXNU/kits/ArmSmmu4K" \
+            "$CM_BUILD_DIR/drivers/QcomIris/tools/check.sh" 2>&1 | tee "$CM_BUILD_DIR/artifacts/pillar_a_qcomiris_check.log"
+
+          echo "=== QcomIris v12 strict Apple Clang -Wall -Wextra -Werror (NO -Wno-unused-function) -fno-threadsafe-statics ==="
+          IRIS_LIN="$CM_BUILD_DIR/drivers/QcomIris/deps/linux/drivers/media/platform/qcom/iris"
+          xcrun clang++ -std=gnu++17 -fno-threadsafe-statics -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -DQCOM_IRIS_ENABLE_ENCODER=1 -DQCOM_IRIS_HEAP_TABLES=1 \
+            -I"$CM_BUILD_DIR/drivers/QcomIris/tests/vt-stub" \
+            -I"$CM_BUILD_DIR/drivers/QcomIris/include" -I"$CM_BUILD_DIR/drivers/QcomIris/kernel" \
+            -I"$CM_BUILD_DIR/drivers/QcomIris/shim" -I"$IRIS_LIN" \
+            -c "$CM_BUILD_DIR/drivers/QcomIris/kernel/VtHost.cpp" -o /tmp/vthost_strict_apple.o
+          echo "VTHOST_APPLE_CLANG_STRICT_NO_UNUSED_FN=PASS" | tee -a "$CM_BUILD_DIR/artifacts/pillar_a_qcomiris_check.log"
+
+          echo "=== QcomIris v12 VtLowLatencyRc.h Apple Clang TSan (0 warnings) ==="
+          cat > /tmp/llrc_tsan_mac.cpp <<'CPP'
+          #include "VtLowLatencyRc.h"
+          #include <atomic>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <mutex>
+          #include <thread>
+          #define CHECK(x) do { if (!(x)) { fprintf(stderr, "TSAN FAIL %d\n", __LINE__); abort(); } } while (0)
+          int main() {
+              std::mutex mu;
+              qcomiris_vt_ll::SessionRcConfig cfg;
+              qcomiris_vt_ll::LowLatencyRefTracker tr;
+              std::atomic<bool> done{false};
+              std::thread reader([&] {
+                  while (!done.load(std::memory_order_acquire)) {
+                      std::lock_guard<std::mutex> lk(mu);
+                      (void)cfg.clientRateControl();
+                      (void)cfg.ltrSlotCount();
+                  }
+              });
+              for (int i = 0; i < 200; ++i) {
+                  std::lock_guard<std::mutex> lk(mu);
+                  cfg.applyProperty("EnableUserRefForFacetime", true, 0);
+                  cfg.applyProperty("UseLongTermReference", true, 0);
+                  cfg.applyProperty("NumberOfTemporalLayers", false, 2);
+                  qcomiris_vt_ll::FrameRcInput in;
+                  in.forceKey = (i == 0);
+                  in.markLtr = (i == 0);
+                  in.hasSliceQp = true;
+                  in.sliceQp = 28u + uint32_t(i % 10);
+                  in.attachDpb = true;
+                  qcomiris_vt_ll::FrameHfiPlan hp;
+                  qcomiris_vt_ll::DpbReport dpb;
+                  CHECK(tr.planFrame(in, cfg.ltrSlotCount(), hp, dpb) == 0);
+              }
+              done.store(true, std::memory_order_release);
+              reader.join();
+              printf("llrc_tsan_mac: PASS (0 warnings, 200 iterations)\n");
+              return 0;
+          }
+          CPP
+          xcrun clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=thread \
+            -I"$CM_BUILD_DIR/drivers/QcomIris/kernel" /tmp/llrc_tsan_mac.cpp -o /tmp/llrc_tsan_mac
+          /tmp/llrc_tsan_mac 2>&1 | tee "$CM_BUILD_DIR/artifacts/pillar_a_qcomiris_tsan.log"
+
+          echo "=== #191 v3 check-qcom-iris-encoder-optin.py ==="
+          python3 "$CM_BUILD_DIR/scripts/check-qcom-iris-encoder-optin.py" 2>&1 | tee "$CM_BUILD_DIR/artifacts/pillar_a_191_optin.log"
+
+          echo "=== #191 v3 tools/vt_hw_enc_verify.mm strict -Werror Apple Clang compile ==="
+          xcrun clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fobjc-arc \
+            -framework Foundation -framework CoreFoundation -framework CoreMedia \
+            -framework CoreVideo -framework VideoToolbox \
+            "$CM_BUILD_DIR/tools/vt_hw_enc_verify.mm" -o /tmp/vt_hw_enc_verify
+          echo "VT_HW_ENC_VERIFY_COMPILE=PASS" | tee "$CM_BUILD_DIR/artifacts/pillar_a_vt_verify_m2.log"
+          set +e
+          /tmp/vt_hw_enc_verify --frames 15 >> "$CM_BUILD_DIR/artifacts/pillar_a_vt_verify_m2.log" 2>&1
+          VT_RUN_RC=$?
+          set -e
+          echo "VT_HW_ENC_VERIFY_M2_VM_RUN_RC=$VT_RUN_RC (informational: CI VM may lack HW VT encoder)" | tee -a "$CM_BUILD_DIR/artifacts/pillar_a_vt_verify_m2.log"
+
+      - name: 3. Pillar B-Host - QcomDwc3#8, #388 Deep-Sleep, #385 Charging Apple Clang suites
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          cd "$CM_BUILD_DIR"
+
+          echo "=== QcomDwc3#8 Apple Clang ASan+UBSan ==="
+          for t in dwc3_sleep_host ucsi_host usb_host_guard_host; do
+            xcrun clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+              -I"$CM_BUILD_DIR/drivers/QcomDwc3" \
+              "$CM_BUILD_DIR/drivers/QcomDwc3/tests/$t.cpp" -o "/tmp/$t"
+            "/tmp/$t"
+          done 2>&1 | tee "$CM_BUILD_DIR/artifacts/pillar_b_qcomdwc3_host.log"
+
+          echo "=== #388 Sheng Deep-Sleep Apple Clang host suites ==="
+          {
+            python3 "$CM_BUILD_DIR/scripts/check-sheng-sleep-host.py"
+            python3 "$CM_BUILD_DIR/scripts/check-qsh-als-host.py"
+            python3 "$CM_BUILD_DIR/scripts/check-lid-clamshell-host.py"
+            python3 "$CM_BUILD_DIR/scripts/check-power-policy-host.py"
+            python3 "$CM_BUILD_DIR/scripts/check-battery-host.py"
+          } 2>&1 | tee "$CM_BUILD_DIR/artifacts/pillar_b_sheng_deepsleep_host.log"
+
+          echo "=== #385 3-Firmware Charging Apple Clang host suites ==="
+          {
+            python3 /tmp/sheng_385/scripts/check-battery-host.py
+            python3 /tmp/sheng_385/scripts/check-charge-thermal-host.py
+          } 2>&1 | tee "$CM_BUILD_DIR/artifacts/pillar_b_385_charging_host.log"
+
+      - name: 4. Pillar B-Kernel - arm64e XNU + XnuPrelink dual kernel.macho (OFF vs =1) & #385 arm64e compile
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          export UNIXNU_ROOT="$CM_BUILD_DIR/UniXNU"
+          export QCOM_IRIS_DIR="$CM_BUILD_DIR/drivers/QcomIris"
+          export UNIXNU_ALLOW_MISSING_FIRMWARE="1"
+          cd "$CM_BUILD_DIR"
+
+          python3 "$CM_BUILD_DIR/scripts/extract-files.py" --device "$CM_BUILD_DIR"
+          python3 "$CM_BUILD_DIR/drivers/Ath12kWifi/tools/fetch-sources.py"
+          cd "$CM_BUILD_DIR/UniXNU"
+          ./unixnu defconfig sheng_macos_defconfig -D "$CM_BUILD_DIR" --os macos-27
+          ./unixnu fetch --os macos-27
+
+          echo "=== Run 1: arm64e kernel.macho with UNIXNU_QCOM_IRIS_ENABLE_ENCODER=0 (default OFF) ==="
+          UNIXNU_QCOM_IRIS_ENABLE_ENCODER=0 ./unixnu build kernel -D "$CM_BUILD_DIR" --os macos-27
+          KERNEL_OUT=$(find "$CM_BUILD_DIR/UniXNU/out/sheng" -path '*/kernel/kernel.macho' | head -n 1)
+          [ -n "$KERNEL_OUT" ] || { echo "FATAL: kernel.macho not found after Run 1" >&2; exit 1; }
+          WORK_DIR=$(dirname "$(dirname "$KERNEL_OUT")")
+          BUILD_REP=$(find "$WORK_DIR/tree/build" -maxdepth 2 -name build-report.json | head -n 1)
+          [ -n "$BUILD_REP" ] || { echo "FATAL: build-report.json not found in $WORK_DIR/tree/build" >&2; exit 1; }
+          cp "$BUILD_REP" "$CM_BUILD_DIR/artifacts/build_report_enc_off.json"
+          SHA_OFF=$(shasum -a 256 "$KERNEL_OUT" | awk '{print $1}')
+          SZ_OFF=$(stat -f%z "$KERNEL_OUT")
+          xcrun nm -j "$KERNEL_OUT" > /tmp/nm_off.txt
+
+          echo "=== Run 2: arm64e kernel.macho with UNIXNU_QCOM_IRIS_ENABLE_ENCODER=1 (opt-in ON) ==="
+          find "$WORK_DIR/tree/build" -maxdepth 3 -type d -name qcom-iris -exec rm -rf {} +
+          rm -f "$KERNEL_OUT"
+          UNIXNU_QCOM_IRIS_ENABLE_ENCODER=1 ./unixnu build kernel -D "$CM_BUILD_DIR" --os macos-27
+          cp "$BUILD_REP" "$CM_BUILD_DIR/artifacts/build_report_enc_on.json"
+          SHA_ON=$(shasum -a 256 "$KERNEL_OUT" | awk '{print $1}')
+          SZ_ON=$(stat -f%z "$KERNEL_OUT")
+          xcrun nm -j "$KERNEL_OUT" > /tmp/nm_on.txt
+
+          python3 - "$SHA_OFF" "$SZ_OFF" "$SHA_ON" "$SZ_ON" \
+            "$CM_BUILD_DIR/artifacts/build_report_enc_off.json" \
+            "$CM_BUILD_DIR/artifacts/build_report_enc_on.json" \
+            /tmp/nm_off.txt /tmp/nm_on.txt "$KERNEL_OUT" \
+            "$CM_BUILD_DIR/artifacts/pillar_b_dual_kernel_audit.txt" <<'PY'
+          import json, pathlib, sys
+          sha_off, sz_off, sha_on, sz_on, rep_off_p, rep_on_p, nm_off_p, nm_on_p, k_on_p, out_p = sys.argv[1:]
+          rep_off = json.loads(pathlib.Path(rep_off_p).read_text())
+          rep_on = json.loads(pathlib.Path(rep_on_p).read_text())
+          assert rep_off.get("qcom_iris_encoder_enabled") is False, rep_off
+          assert rep_on.get("qcom_iris_encoder_enabled") is True, rep_on
+          assert sha_off != sha_on, "OFF and ON kernel.macho SHA-256 must differ!"
+          nm_off = set(pathlib.Path(nm_off_p).read_text().splitlines())
+          nm_on = set(pathlib.Path(nm_on_p).read_text().splitlines())
+          k_on_bytes = pathlib.Path(k_on_p).read_bytes()
+
+          for sym in ("_sheng_usb_sleep_quiescing", "_sheng_video_sleep_quiesce", "_qcom_dwc3_sleep_quiesce"):
+              assert sym in nm_off, f"Missing deep-sleep symbol in OFF kernel: {sym}"
+              assert sym in nm_on, f"Missing deep-sleep symbol in ON kernel: {sym}"
+
+          enc_syms = (
+              "_vt_host_enc_sessions",
+              "_vt_host_enc_frames_in",
+              "_vt_host_enc_frames_out",
+              "_vt_host_enc_lowlat_frames",
+              "_vt_host_enc_errors",
+              "_vt_host_enc_dropped",
+          )
+          for sym in enc_syms:
+              assert sym not in nm_off, f"Encoder symbol leaked into OFF kernel: {sym}"
+              assert sym in nm_on, f"Missing encoder symbol in ON kernel: {sym}"
+
+          dpb_hits = k_on_bytes.count(b"DecodedPictureBuffer")
+          ave_hits = k_on_bytes.count(b"com.apple.videotoolbox.videoencoder.ave.avc")
+          assert dpb_hits > 0 and ave_hits > 0, f"Missing LLRC strings in ON kernel: dpb={dpb_hits} ave={ave_hits}"
+
+          lines = [
+              "DUAL_KERNEL_ARM64E_AUDIT=PASS",
+              f"kernel_off_bytes={sz_off} sha256={sha_off}",
+              f"kernel_on_bytes={sz_on} sha256={sha_on}",
+              f"off_qcom_iris_encoder_enabled={rep_off['qcom_iris_encoder_enabled']}",
+              f"on_qcom_iris_encoder_enabled={rep_on['qcom_iris_encoder_enabled']}",
+              "deep_sleep_symbols_verified=3/3 (OFF & ON)",
+              "encoder_symbols_absent_in_off=6/6",
+              "encoder_symbols_present_in_on=6/6",
+              f"on_kernel_DecodedPictureBuffer_hits={dpb_hits}",
+              f"on_kernel_ave_avc_id_hits={ave_hits}",
+          ]
+          text = "\n".join(lines) + "\n"
+          print(text)
+          pathlib.Path(out_p).write_text(text)
+          PY
+
+          echo "=== #385 Charging isolated arm64e XNU kernel compile proof (ShengBattmgr.c + ShengBattery.cpp) ==="
+          python3 - "$WORK_DIR/tree" /tmp/sheng_385/package "$CM_BUILD_DIR/artifacts/pillar_b_385_arm64e_compile.log" <<'PY'
+          import json, pathlib, subprocess, sys
+          tree = pathlib.Path(sys.argv[1])
+          pkg = pathlib.Path(sys.argv[2])
+          out_log = pathlib.Path(sys.argv[3])
+          xnu_build = tree / "build/xnu"
+          c_json = next(xnu_build.rglob("startup.o.json"))
+          cpp_json = next(xnu_build.rglob("IOPlatformExpert.cpo.json"))
+          c_rec = json.loads(c_json.read_text().strip().rstrip(","))
+          cpp_rec = json.loads(cpp_json.read_text().strip().rstrip(","))
+          def build_cmd(rec, src, dst, is_c):
+              cmd, args, i = [], rec["arguments"], 0
+              while i < len(args):
+                  v = args[i]
+                  if v == rec["file"]:
+                      cmd.append(str(src))
+                  elif v in ("-o", "-MF", "-MT", "-MJ"):
+                      if v == "-o": cmd += ["-o", str(dst)]
+                      i += 1
+                  elif v == "-Xclang" and args[i + 1].startswith("-W"):
+                      i += 1
+                  elif not v.startswith("-W"):
+                      cmd.append(v)
+                  i += 1
+              cmd += ["-Oz", "-Wall", "-Wextra", "-Werror", "-I", str(tree / ".cache/xnu-work/osfmk"), "-I", str(pkg), "-I", str(tree / "kits/sheng")]
+              if is_c:
+                  cmd += ["-mgeneral-regs-only"]
+              else:
+                  cmd += ["-Wno-unused-parameter", "-Wno-unnecessary-virtual-specifier",
+                          "-Wno-c99-designator", "-Wno-reorder-init-list", "-Wno-deprecated-enum-enum-conversion"]
+              return cmd
+          logs = []
+          for label, rec, src, dst, is_c in [
+              ("ShengBattmgr.c", c_rec, pkg / "ShengBattmgr.c", "/tmp/385_ShengBattmgr.o", True),
+              ("ShengBattery.cpp", cpp_rec, pkg / "ShengBattery.cpp", "/tmp/385_ShengBattery.o", False),
+          ]:
+              cmd = build_cmd(rec, src, dst, is_c)
+              res = subprocess.run(cmd, cwd=rec["directory"], capture_output=True, text=True)
+              logs.append(f"=== {label} rc={res.returncode} ===\n{res.stdout}{res.stderr}")
+              assert res.returncode == 0, logs[-1]
+          logs.append("PR_385_ARM64E_KERNEL_COMPILE=PASS")
+          text = "\n".join(logs) + "\n"
+          print(text)
+          out_log.write_text(text)
+          PY
+
+      - name: 5. Pillar C - P2 GPU NativeMetal@2ff51c48 (#155) vs +#157 vs +#157+#152 (strictly NO #134)
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          export CARGO_TARGET_DIR="$CM_BUILD_DIR/NativeMetal/target"
+          NM_DIR="$CM_BUILD_DIR/UniXNU/drivers/NativeMetal"
+          NM_PLUGIN_SCRIPT="$CM_BUILD_DIR/UniXNU/scripts/build-native-metal-plugin.py"
+          AUDIT="$CM_BUILD_DIR/artifacts/pillar_c_p2_gpu_nativemetal_audit.txt"
+          : > "$AUDIT"
+
+          sha_of() {
+            awk -v p="$1" '$2==p{print $1}' "$CM_BUILD_DIR/patches/ci_r3_verify/SHA256SUMS"
+          }
+          SHA_157=$(sha_of "patches/ci_r3_verify/nm_157.patch")
+          SHA_152=$(sha_of "patches/ci_r3_verify/nm_152.patch")
+
+          echo "=== C1. Stock NativeMetal@2ff51c48 (#155) unit tests & arm64e bundle ===" | tee -a "$AUDIT"
+          (cd "$NM_DIR" && python3 tools/run_cpp_tests.py) 2>&1 | tee "$CM_BUILD_DIR/artifacts/nm_stock_cpp.log"
+          (cd "$NM_DIR" && python3 tools/run_objc_tests.py) 2>&1 | tee "$CM_BUILD_DIR/artifacts/nm_stock_objc.log"
+          (cd "$NM_DIR" && cargo test --workspace) 2>&1 | tee "$CM_BUILD_DIR/artifacts/nm_stock_cargo.log"
+          python3 "$NM_PLUGIN_SCRIPT" --target macos27 --pagesize 16384 --no-seed-cache \
+            --source "$NM_DIR" --out /tmp/nm_stock/NativeAdrenoMetal.bundle --work /tmp/nm_work_stock
+          STOCK_BIN="/tmp/nm_stock/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
+          STOCK_SHA=$(shasum -a 256 "$STOCK_BIN" | awk '{print $1}')
+          echo "STOCK_2ff51c48_TESTS=PASS sha256=$STOCK_SHA" | tee -a "$AUDIT"
+          cp /tmp/nm_stock/bundle-receipt.json "$CM_BUILD_DIR/artifacts/nm_stock_receipt.json"
+
+          echo "=== C2. Apply #157 (455b3023 ir3_nosalu constant partition) via apply_verified_overlay.py ===" | tee -a "$AUDIT"
+          python3 "$CM_BUILD_DIR/tools/apply_verified_overlay.py" \
+            --repo "$NM_DIR" \
+            --expect-base-sha 2ff51c48d99817a3ae586108388e8a3af4cd219b \
+            --patch "$CM_BUILD_DIR/patches/ci_r3_verify/nm_157.patch=$SHA_157" \
+            --manifest-out "$CM_BUILD_DIR/artifacts/overlay_nm_157.json"
+          (cd "$NM_DIR" && python3 tools/run_cpp_tests.py) 2>&1 | tee "$CM_BUILD_DIR/artifacts/nm_157_cpp.log"
+          (cd "$NM_DIR" && cargo test --workspace) 2>&1 | tee "$CM_BUILD_DIR/artifacts/nm_157_cargo.log"
+          python3 "$NM_PLUGIN_SCRIPT" --target macos27 --pagesize 16384 --no-seed-cache \
+            --source "$NM_DIR" --out /tmp/nm_157/NativeAdrenoMetal.bundle --work /tmp/nm_work_157
+          BIN_157="/tmp/nm_157/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
+          SHA_BIN_157=$(shasum -a 256 "$BIN_157" | awk '{print $1}')
+          if [ "$SHA_BIN_157" = "$STOCK_SHA" ]; then
+            echo "FATAL: #157 bundle binary identical to stock!" >&2
+            exit 1
+          fi
+          echo "PR_157_TESTS_AND_BUNDLE=PASS sha256=$SHA_BIN_157 (differs from stock)" | tee -a "$AUDIT"
+          cp /tmp/nm_157/bundle-receipt.json "$CM_BUILD_DIR/artifacts/nm_157_receipt.json"
+
+          echo "=== C3. Independent check of #152 (a8456bee NMV2AirMemCache) on top of #157 ===" | tee -a "$AUDIT"
+          GOT_152=$(shasum -a 256 "$CM_BUILD_DIR/patches/ci_r3_verify/nm_152.patch" | awk '{print $1}')
+          if [ "$GOT_152" != "$SHA_152" ]; then echo "FATAL: nm_152.patch SHA mismatch" >&2; exit 1; fi
+          git -C "$NM_DIR" apply --check "$CM_BUILD_DIR/patches/ci_r3_verify/nm_152.patch"
+          git -C "$NM_DIR" apply "$CM_BUILD_DIR/patches/ci_r3_verify/nm_152.patch"
+          set +e
+          python3 "$NM_PLUGIN_SCRIPT" --target macos27 --pagesize 16384 --no-seed-cache \
+            --source "$NM_DIR" --out /tmp/nm_157_152/NativeAdrenoMetal.bundle --work /tmp/nm_work_157_152 \
+            > "$CM_BUILD_DIR/artifacts/nm_152_bundle_build.log" 2>&1
+          RC_152_BUNDLE=$?
+          (cd "$NM_DIR" && python3 tools/run_objc_tests.py) > "$CM_BUILD_DIR/artifacts/nm_152_objc.log" 2>&1
+          RC_152_OBJC=$?
+          set -e
+          if [ "$RC_152_BUNDLE" -eq 0 ]; then
+            BIN_152="/tmp/nm_157_152/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
+            SHA_BIN_152=$(shasum -a 256 "$BIN_152" | awk '{print $1}')
+            echo "PR_152_BUNDLE=PASS sha256=$SHA_BIN_152 objc_rc=$RC_152_OBJC" | tee -a "$AUDIT"
+            cp /tmp/nm_157_152/bundle-receipt.json "$CM_BUILD_DIR/artifacts/nm_152_receipt.json"
+          else
+            echo "PR_152_BUNDLE=FAIL (rc=$RC_152_BUNDLE, objc_rc=$RC_152_OBJC) - see nm_152_bundle_build.log" | tee -a "$AUDIT"
+            tail -n 30 "$CM_BUILD_DIR/artifacts/nm_152_bundle_build.log" | tee -a "$AUDIT"
+          fi
+    artifacts:
+      - artifacts/**
+      - UniXNU/out/sheng/*/*/logs/*.log

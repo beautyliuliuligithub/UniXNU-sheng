@@ -1,0 +1,1235 @@
+From de6efa13713fcc292b7818dc1e2a6771cf107f42 Mon Sep 17 00:00:00 2001
+From: beautyliuliuligithub <beautyliuliuligithub@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 14:05:00 +0800
+Subject: [PATCH] video: add opt-in QcomIris VT encoder wiring, diag telemetry,
+ and verifier
+
+---
+ package/BootDiagExport.c                 |  17 +
+ package/BootLog.c                        |  14 +
+ scripts/build-gop-legacy-display-27.py   |  17 +-
+ scripts/build-qcom-iris.py               |  12 +-
+ scripts/check-qcom-iris-encoder-optin.py | 199 +++++++
+ tools/vt_hw_enc_verify.mm                | 701 +++++++++++++++++++++++
+ tools/vt_hw_enc_verify.sh                | 129 +++++
+ 7 files changed, 1084 insertions(+), 5 deletions(-)
+ create mode 100755 scripts/check-qcom-iris-encoder-optin.py
+ create mode 100644 tools/vt_hw_enc_verify.mm
+ create mode 100755 tools/vt_hw_enc_verify.sh
+
+diff --git a/package/BootDiagExport.c b/package/BootDiagExport.c
+index 1e61c8e..31b6544 100644
+--- a/package/BootDiagExport.c
++++ b/package/BootDiagExport.c
+@@ -1386,6 +1386,12 @@ extern uint32_t native_dpu9_layer_stats[2][5] __attribute__((weak_import));
+ extern uint32_t native_dpu9_motion_stats[7] __attribute__((weak_import));
+ extern uint32_t native_dpu9_video_stats[15] __attribute__((weak_import));
+ extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
++extern volatile uint32_t vt_host_enc_sessions __attribute__((weak_import));
++extern volatile uint32_t vt_host_enc_frames_in __attribute__((weak_import));
++extern volatile uint32_t vt_host_enc_frames_out __attribute__((weak_import));
++extern volatile uint32_t vt_host_enc_lowlat_frames __attribute__((weak_import));
++extern volatile uint32_t vt_host_enc_errors __attribute__((weak_import));
++extern volatile uint32_t vt_host_enc_dropped __attribute__((weak_import));
+ extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
+ 
+ // Live read-only display/GPU telemetry snapshot for SSH 120 Hz A/B benchmarking without rebooting into linux-log.
+@@ -1472,6 +1478,17 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
+       store[i] = __atomic_load_n(&native_legacy_video_store[i], __ATOMIC_RELAXED);
+     DD_PUT(f_store, store[0], store[1], store[2], store[3], store[4], store[5], store[6], store[7]);
+   }
++  if (&vt_host_enc_sessions) {
++    static const char f_vtenc[] BL_DC_STR =
++      "[video vt enc] sessions=%u in=%u out=%u lowlat=%u err=%u drop=%u\n";
++    DD_PUT(f_vtenc,
++           __atomic_load_n(&vt_host_enc_sessions, __ATOMIC_RELAXED),
++           &vt_host_enc_frames_in ? __atomic_load_n(&vt_host_enc_frames_in, __ATOMIC_RELAXED) : 0u,
++           &vt_host_enc_frames_out ? __atomic_load_n(&vt_host_enc_frames_out, __ATOMIC_RELAXED) : 0u,
++           &vt_host_enc_lowlat_frames ? __atomic_load_n(&vt_host_enc_lowlat_frames, __ATOMIC_RELAXED) : 0u,
++           &vt_host_enc_errors ? __atomic_load_n(&vt_host_enc_errors, __ATOMIC_RELAXED) : 0u,
++           &vt_host_enc_dropped ? __atomic_load_n(&vt_host_enc_dropped, __ATOMIC_RELAXED) : 0u);
++  }
+   if (&native_legacy_plane_stats) {
+     static const char f_proposals[] BL_DC_STR =
+       "[planes in] update=%u/%u/%u/%u yuv=%u/%u/%u/%u accepted_yuv=%u rejected_yuv=%u reject=%u/%u/%u/%u detail=%u/%u/%u/%u/%u valid3=%u valid4=%u\n";
+diff --git a/package/BootLog.c b/package/BootLog.c
+index 30d3472..86b9137 100644
+--- a/package/BootLog.c
++++ b/package/BootLog.c
+@@ -419,6 +419,9 @@ extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import)), vt_para
+ extern volatile uint32_t vt_host_sessions __attribute__((weak_import)), vt_host_frames_in __attribute__((weak_import)),
+     vt_host_frames_out __attribute__((weak_import)), vt_host_frames_dropped __attribute__((weak_import)),
+     vt_host_errors __attribute__((weak_import)), vt_host_error_stage __attribute__((weak_import));
++extern volatile uint32_t vt_host_enc_sessions __attribute__((weak_import)), vt_host_enc_frames_in __attribute__((weak_import)),
++    vt_host_enc_frames_out __attribute__((weak_import)), vt_host_enc_lowlat_frames __attribute__((weak_import)),
++    vt_host_enc_errors __attribute__((weak_import)), vt_host_enc_dropped __attribute__((weak_import));
+ extern volatile int32_t vt_host_error_value __attribute__((weak_import));
+ extern char vt_host_trace[64][112] __attribute__((weak_import));
+ extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
+@@ -1491,6 +1494,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
+   // firmware's version. [video vt]: VideoToolbox's paravirtualized codecs over it: the transport's stage (1 classes
+   // registered, 2 service published), opens, messages and refused messages (VtParavirt.cpp); the host's sessions, frames given,
+   // frames handed over with a picture, frames handed over as dropped, errors and the last error's stage and value (VtHost.cpp).
++  // [video vt enc]: optional encoder telemetry when UNIXNU_QCOM_IRIS_ENABLE_ENCODER=1 (sessions, in, out, lowlat, errors, dropped).
+   if (&native_video_stats && native_video_stats[0]) {
+     const volatile int32_t *v = native_video_stats;
+     char row[320];
+@@ -1525,6 +1529,16 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
+                vt_host_frames_out, vt_host_frames_dropped, vt_host_errors, vt_host_error_stage, vt_host_error_value);
+       at = put(out, at, cap, row, sizeof row);
+     }
++    if (&vt_host_enc_sessions) {
++      snprintf(row, sizeof row, "[video vt enc] %u %u %u %u %u %u",
++               __atomic_load_n(&vt_host_enc_sessions, __ATOMIC_RELAXED),
++               &vt_host_enc_frames_in ? __atomic_load_n(&vt_host_enc_frames_in, __ATOMIC_RELAXED) : 0u,
++               &vt_host_enc_frames_out ? __atomic_load_n(&vt_host_enc_frames_out, __ATOMIC_RELAXED) : 0u,
++               &vt_host_enc_lowlat_frames ? __atomic_load_n(&vt_host_enc_lowlat_frames, __ATOMIC_RELAXED) : 0u,
++               &vt_host_enc_errors ? __atomic_load_n(&vt_host_enc_errors, __ATOMIC_RELAXED) : 0u,
++               &vt_host_enc_dropped ? __atomic_load_n(&vt_host_enc_dropped, __ATOMIC_RELAXED) : 0u);
++      at = put(out, at, cap, row, sizeof row);
++    }
+     // [video vt log]: the host's last 64 lines (VtHost.cpp, trace), oldest first.
+     if (&vt_host_trace_count && vt_host_trace_count) {
+       const uint32_t n = vt_host_trace_count;
+diff --git a/scripts/build-gop-legacy-display-27.py b/scripts/build-gop-legacy-display-27.py
+index bae2a41..2a970be 100644
+--- a/scripts/build-gop-legacy-display-27.py
++++ b/scripts/build-gop-legacy-display-27.py
+@@ -970,21 +970,32 @@ IRIS = Path(os.environ.get('QCOM_IRIS_DIR') or
+ require((IRIS / 'include/QcomIrisDevice.h').exists() and (IRIS / 'kernel/VtParavirt.cpp').exists(), 'QcomIris module directory')
+ IRIS_OUT = board_dir / 'qcom-iris'
+ IRIS_OUT.mkdir(parents=True, exist_ok=True)
++_raw_iris_enc = os.environ.get('UNIXNU_QCOM_IRIS_ENABLE_ENCODER', '').strip()
++require(_raw_iris_enc in ('', '0', '1'),
++        f'Invalid UNIXNU_QCOM_IRIS_ENABLE_ENCODER={_raw_iris_enc!r} (expected 0 or 1)')
++QCOM_IRIS_ENABLE_ENCODER = _raw_iris_enc == '1'
+ input_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-qcom-iris.py', IRIS, IRIS_OUT / 'c',
+     '--tree', ROOT], text=True).splitlines() if line.startswith('OBJ ')]
++iris_c_report = json.loads((IRIS_OUT / 'c/report.json').read_text())
++require(iris_c_report.get('encoder_enabled') is QCOM_IRIS_ENABLE_ENCODER,
++        'QcomIris C/C++ QCOM_IRIS_ENABLE_ENCODER build-flag mismatch')
+ for stem in ('Sm8550VideoCc', 'Sm8550AppsSmmu'):
+     compile_c(ROOT / 'kits/Sm8550Platform' / (stem + '.c'), IRIS_OUT / (stem + '.o'))
+     input_objects.append(IRIS_OUT / (stem + '.o'))
++iris_enc_flags = ('-DQCOM_IRIS_ENABLE_ENCODER=1',) if QCOM_IRIS_ENABLE_ENCODER else ()
+ iris_flags = ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str(IRIS / 'shim'),
+               '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'), '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/ArmSmmu4K'))
+ for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp',
+             IRIS / 'kernel/VtParavirt.cpp'):
+-    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + ('-Os',))   # native text is short of room
++    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + iris_enc_flags + ('-Os',))   # native text is short of room
+ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
+      IRIS_OUT / 'VtParavirt.o', IRIS_OUT / 'VtParavirt.late.o'])
+ input_objects += [IRIS_OUT / 'VideoProbe.o', IRIS_OUT / 'VideoToolboxProbe.o', IRIS_OUT / 'IrisMedia.o', IRIS_OUT / 'VtHost.o',
+                   IRIS_OUT / 'VtParavirt.late.o']
+-print('Video: the iris decoder device and the VideoToolbox host')
++if QCOM_IRIS_ENABLE_ENCODER:
++    print('Video: the iris decoder+encoder device (opt-in UNIXNU_QCOM_IRIS_ENABLE_ENCODER=1) and the VideoToolbox host')
++else:
++    print('Video: the iris decoder device and the VideoToolbox host')
+ CAM = Path(os.environ.get('QCOM_CAMERA_DIR') or
+            (ROOT / 'drivers/QcomCamera' if (ROOT / 'drivers/QcomCamera').is_dir() else DEVICE / 'drivers/QcomCamera'))
+ HAS_UVC = False
+@@ -1302,7 +1313,7 @@ def source_name(path):
+ 
+ 
+ (OUT / 'build-report.json').write_text(json.dumps(dict(
+-    page_size=PAGE_SIZE, sheng_dpu9_frontend=paired,
++    page_size=PAGE_SIZE, sheng_dpu9_frontend=paired, qcom_iris_encoder_enabled=QCOM_IRIS_ENABLE_ENCODER,
+     source_sha256={source_name(p): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
+     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
+     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
+diff --git a/scripts/build-qcom-iris.py b/scripts/build-qcom-iris.py
+index a21a105..dadc23d 100644
+--- a/scripts/build-qcom-iris.py
++++ b/scripts/build-qcom-iris.py
+@@ -2,7 +2,7 @@
+ """Build the C parts of QcomIris (the iris core, sessions and buffers, the VPU SMMU domain, the VideoToolbox paravirtualized codec
+ host) for the selected native kernel, with the flags of one osfmk file. The ArmSmmu4K kit itself comes from the GPU kit archive.
+ Prints OBJ lines for the board build."""
+-import argparse, hashlib, json, subprocess, sys
++import argparse, hashlib, json, os, subprocess, sys
+ from pathlib import Path
+ p = argparse.ArgumentParser(description=__doc__)
+ p.add_argument('component', type=Path)
+@@ -10,6 +10,10 @@ p.add_argument('output', type=Path)
+ p.add_argument('--tree', type=Path, required=True)
+ a = p.parse_args()
+ component, tree, out = a.component.resolve(), a.tree.resolve(), a.output.resolve()
++raw_enc = os.environ.get('UNIXNU_QCOM_IRIS_ENABLE_ENCODER', '').strip()
++if raw_enc not in ('', '0', '1'):
++    raise SystemExit(f'Invalid UNIXNU_QCOM_IRIS_ENABLE_ENCODER={raw_enc!r} (expected 0 or 1)')
++encoder_enabled = raw_enc == '1'
+ out.mkdir(parents=True, exist_ok=True)
+ subprocess.run([sys.executable, component / 'tools/fetch-sources.py'], check=True, stdout=subprocess.DEVNULL)
+ iris = component / 'deps/linux/drivers/media/platform/qcom/iris'
+@@ -34,7 +38,10 @@ for source in sources:
+             cmd.append(value)
+         i += 1
+     # -Os: the kernel's native text has little room left below the collection data.
+-    cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-mgeneral-regs-only'] + ['-I' + str(d) for d in includes]
++    cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-mgeneral-regs-only']
++    if encoder_enabled:
++        cmd.append('-DQCOM_IRIS_ENABLE_ENCODER=1')
++    cmd += ['-I' + str(d) for d in includes]
+     (out / (source.stem + '.command.json')).write_text(json.dumps(cmd, indent=2) + '\n')
+     result = subprocess.run(cmd, cwd=recipe['directory'], text=True, capture_output=True)
+     (out / (source.stem + '.log')).write_text(result.stdout + result.stderr)
+@@ -42,6 +49,7 @@ for source in sources:
+         raise SystemExit(f'{source}:\n{result.stderr[-4000:]}')
+     objects.append(obj)
+ (out / 'report.json').write_text(json.dumps(dict(built=True, hardware_verified=False,
++    encoder_enabled=encoder_enabled,
+     source={str(s): hashlib.sha256(s.read_bytes()).hexdigest() for s in sources},
+     objects={o.name: hashlib.sha256(o.read_bytes()).hexdigest() for o in objects}), indent=2) + '\n')
+ for obj in objects:
+diff --git a/scripts/check-qcom-iris-encoder-optin.py b/scripts/check-qcom-iris-encoder-optin.py
+new file mode 100755
+index 0000000..f015d15
+--- /dev/null
++++ b/scripts/check-qcom-iris-encoder-optin.py
+@@ -0,0 +1,199 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Host behavioral and contract tests for opt-in QcomIris VideoToolbox encoder build wiring."""
++import ast
++import json
++import os
++import pathlib
++import re
++import stat
++import subprocess
++import sys
++import tempfile
++
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++BUILD_IRIS = ROOT / "scripts/build-qcom-iris.py"
++BUILD_DISP = ROOT / "scripts/build-gop-legacy-display-27.py"
++BOOT_DIAG = ROOT / "package/BootDiagExport.c"
++BOOT_LOG = ROOT / "package/BootLog.c"
++VT_MM = ROOT / "tools/vt_hw_enc_verify.mm"
++VT_SH = ROOT / "tools/vt_hw_enc_verify.sh"
++
++# 1. Syntax-check modified build scripts
++for script in (BUILD_IRIS, BUILD_DISP):
++    ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
++
++# 2. Behavioral test of scripts/build-qcom-iris.py under unset, 0, 1, and invalid typo env values
++with tempfile.TemporaryDirectory(prefix="qcom_iris_optin_") as td:
++    tmp = pathlib.Path(td)
++    comp = tmp / "QcomIris"
++    (comp / "tools").mkdir(parents=True)
++    (comp / "src").mkdir(parents=True)
++    (comp / "include").mkdir(parents=True)
++    (comp / "shim").mkdir(parents=True)
++    iris_lin = comp / "deps/linux/drivers/media/platform/qcom/iris"
++    iris_lin.mkdir(parents=True)
++    (comp / "tools/fetch-sources.py").write_text("print('ok')\n", encoding="utf-8")
++    (comp / "src/IrisSession.c").write_text("int iris_stub(void) { return 0; }\n", encoding="utf-8")
++    (iris_lin / "iris_vpu_buffer.c").write_text("int vpu_buf_stub(void) { return 0; }\n", encoding="utf-8")
++
++    fake_cc = tmp / "fake_cc.py"
++    fake_cc.write_text(
++        "import sys, pathlib\n"
++        "args = sys.argv[1:]\n"
++        "out = args[args.index('-o') + 1]\n"
++        "pathlib.Path(out).write_bytes(b'OBJ')\n",
++        encoding="utf-8",
++    )
++    tree = tmp / "tree"
++    recipe_dir = tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT"
++    recipe_dir.mkdir(parents=True)
++    (tree / "kits/ArmSmmu4K").mkdir(parents=True)
++    (tree / ".cache/xnu-work/osfmk").mkdir(parents=True)
++    recipe = {
++        "directory": str(tmp),
++        "file": "startup.c",
++        "arguments": [sys.executable, str(fake_cc), "-c", "startup.c", "-o", "startup.o"],
++    }
++    (recipe_dir / "startup.o.json").write_text(json.dumps(recipe) + ",\n", encoding="utf-8")
++
++    def run_build(env_val):
++        out_dir = tmp / f"out_{'unset' if env_val is None else env_val}"
++        env = dict(os.environ)
++        if env_val is None:
++            env.pop("UNIXNU_QCOM_IRIS_ENABLE_ENCODER", None)
++        else:
++            env["UNIXNU_QCOM_IRIS_ENABLE_ENCODER"] = env_val
++        res = subprocess.run(
++            [sys.executable, str(BUILD_IRIS), str(comp), str(out_dir), "--tree", str(tree)],
++            env=env,
++            text=True,
++            capture_output=True,
++        )
++        return res, out_dir
++
++    # Default (unset) and explicit 0 MUST omit -DQCOM_IRIS_ENABLE_ENCODER=1 and set encoder_enabled=False
++    for val in (None, "0"):
++        res, out_dir = run_build(val)
++        assert res.returncode == 0, f"build-qcom-iris.py failed for {val!r}: {res.stderr}"
++        rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
++        assert rep["encoder_enabled"] is False, f"Expected encoder_enabled=False for {val!r}"
++        for cmd_file in out_dir.glob("*.command.json"):
++            cmd = json.loads(cmd_file.read_text(encoding="utf-8"))
++            assert "-DQCOM_IRIS_ENABLE_ENCODER=1" not in cmd, f"Flag leaked for {val!r} in {cmd_file.name}"
++
++    # Opt-in =1 MUST pass -DQCOM_IRIS_ENABLE_ENCODER=1 to every C unit and set encoder_enabled=True
++    res, out_dir = run_build("1")
++    assert res.returncode == 0, f"build-qcom-iris.py failed for '1': {res.stderr}"
++    rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
++    assert rep["encoder_enabled"] is True, "Expected encoder_enabled=True for '1'"
++    cmd_files = list(out_dir.glob("*.command.json"))
++    assert len(cmd_files) == 2
++    for cmd_file in cmd_files:
++        cmd = json.loads(cmd_file.read_text(encoding="utf-8"))
++        assert "-DQCOM_IRIS_ENABLE_ENCODER=1" in cmd, f"Missing flag for '1' in {cmd_file.name}"
++
++    # Negative control: invalid typo value ('true') MUST fail loudly
++    res, _ = run_build("true")
++    assert res.returncode != 0, "Invalid UNIXNU_QCOM_IRIS_ENABLE_ENCODER='true' must fail"
++
++# 3. Verify build-gop-legacy-display-27.py strict mismatch guard & build-report provenance
++disp_src = BUILD_DISP.read_text(encoding="utf-8")
++assert "require(_raw_iris_enc in ('', '0', '1')" in disp_src
++assert "iris_c_report.get('encoder_enabled') is QCOM_IRIS_ENABLE_ENCODER" in disp_src
++assert "iris_enc_flags = ('-DQCOM_IRIS_ENABLE_ENCODER=1',) if QCOM_IRIS_ENABLE_ENCODER else ()" in disp_src
++assert "iris_flags + iris_enc_flags + ('-Os',)" in disp_src
++assert "qcom_iris_encoder_enabled=QCOM_IRIS_ENABLE_ENCODER" in disp_src
++
++# 4. Verify EVERY vt_host_enc_* declaration carries weak_import AND null-address guard in BootDiagExport.c / BootLog.c
++ENC_SYMS = (
++    "vt_host_enc_sessions",
++    "vt_host_enc_frames_in",
++    "vt_host_enc_frames_out",
++    "vt_host_enc_lowlat_frames",
++    "vt_host_enc_errors",
++    "vt_host_enc_dropped",
++)
++for path in (BOOT_DIAG, BOOT_LOG):
++    src = path.read_text(encoding="utf-8")
++    for sym in ENC_SYMS:
++        decl_pat = rf"\b{sym}\s+__attribute__\(\(weak_import\)\)"
++        assert re.search(decl_pat, src), f"Missing weak_import declaration for {sym} in {path.name}"
++        if sym == "vt_host_enc_sessions":
++            assert f"if (&{sym})" in src, f"Missing if (&{sym}) guard in {path.name}"
++        else:
++            assert f"&{sym} ? __atomic_load_n(&{sym}" in src, f"Missing null-address guard for {sym} in {path.name}"
++    assert "[video vt enc]" in src, f"Missing [video vt enc] row in {path.name}"
++assert "[video vt enc] sessions=%u in=%u out=%u lowlat=%u err=%u drop=%u" in BOOT_DIAG.read_text(encoding="utf-8")
++
++# 5. Behavioral tests of tools/vt_hw_enc_verify.sh kernel counter delta checker (full matrix + negative controls!)
++sh_src = VT_SH.read_text(encoding="utf-8")
++m_py = re.search(r"python3 - .*?<<'PY'\n(.*?)\nPY", sh_src, re.S)
++assert m_py, "Could not locate embedded counter cross-check script in vt_hw_enc_verify.sh"
++checker_code = m_py.group(1)
++
++def run_delta_check(has_diag, before, after, extra_args=()):
++    return subprocess.run(
++        [sys.executable, "-c", checker_code, has_diag, before, after, *extra_args],
++        text=True,
++        capture_output=True,
++    )
++
++row0 = "[video vt enc] sessions=0 in=0 out=0 lowlat=0 err=0 drop=0"
++row_ok = "[video vt enc] sessions=4 in=480 out=480 lowlat=240 err=0 drop=0"
++row_p010_ok = "[video vt enc] sessions=6 in=720 out=720 lowlat=360 err=0 drop=0"
++row_soak_ok = "[video vt enc] sessions=4 in=1200 out=1200 lowlat=600 err=0 drop=0"
++row_err = "[video vt enc] sessions=4 in=480 out=480 lowlat=240 err=1 drop=0"
++row_drop = "[video vt enc] sessions=4 in=480 out=480 lowlat=240 err=0 drop=1"
++row_no_out = "[video vt enc] sessions=4 in=480 out=0 lowlat=0 err=0 drop=0"
++row_loss = "[video vt enc] sessions=4 in=481 out=480 lowlat=240 err=0 drop=0"
++row_no_ll = "[video vt enc] sessions=4 in=480 out=480 lowlat=0 err=0 drop=0"
++row_low_sess = "[video vt enc] sessions=3 in=480 out=480 lowlat=240 err=0 drop=0"
++row_low_in = "[video vt enc] sessions=4 in=479 out=479 lowlat=240 err=0 drop=0"
++row_trailing = row_ok + " EXTRA"
++
++assert run_delta_check("1", row0, row_ok).returncode == 0
++assert run_delta_check("1", row0, row_p010_ok, ("--p010",)).returncode == 0
++assert run_delta_check("1", row0, row_ok, ("--p010",)).returncode == 2
++assert run_delta_check("1", row0, row_soak_ok, ("--duration-sec", "10")).returncode == 0
++assert run_delta_check("1", row0, row_ok, ("--duration-sec", "10")).returncode == 2
++assert run_delta_check("1", row0, row_err).returncode == 2
++assert run_delta_check("1", row0, row_drop).returncode == 2
++assert run_delta_check("1", row0, row_no_out).returncode == 2
++assert run_delta_check("1", row0, row_loss).returncode == 2
++assert run_delta_check("1", row0, row_no_ll).returncode == 2
++assert run_delta_check("1", row0, row_low_sess).returncode == 2
++assert run_delta_check("1", row0, row_low_in).returncode == 2
++assert run_delta_check("1", row0, row_trailing).returncode == 2
++assert run_delta_check("1", row_ok, row0).returncode == 2
++assert run_delta_check("1", row0, "").returncode == 2
++assert run_delta_check("1", "", row_ok).returncode == 2
++assert run_delta_check("1", "", "").returncode == 2
++assert run_delta_check("0", "", "").returncode == 0
++
++# 6. Verify standalone hardware verifier checks HW accel, P010 Main10/P010 decode sampling, per-frame autoreleasepool, and inline decode
++mm_src = VT_MM.read_text(encoding="utf-8")
++for tok in (
++    "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder",
++    "kVTVideoEncoderSpecification_EnableLowLatencyRateControl",
++    "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder",
++    "kVTProfileLevel_HEVC_Main10_AutoLevel",
++    "CMTIME_IS_NUMERIC",
++    "CMTimeCompare",
++    "verifyHvccMain10",
++    "VTDecompressionSessionCreate",
++    "sampleLumaVaries",
++    "code10",
++    "@autoreleasepool",
++    "h264_normal_720p60_nv12",
++    "h264_lowlat_720p60_nv12",
++    "hevc_normal_720p60_nv12",
++    "hevc_lowlat_720p60_nv12",
++):
++    assert tok in mm_src, f"Missing required verifier check {tok} in {VT_MM.name}"
++
++if os.name == "posix":
++    for exe in (ROOT / "scripts/check-qcom-iris-encoder-optin.py", VT_SH):
++        assert bool(exe.stat().st_mode & stat.S_IXUSR), f"{exe.name} missing +x bit"
++
++print("PASS: qcom-iris opt-in encoder build wiring & behavioral negative-control checks")
+diff --git a/tools/vt_hw_enc_verify.mm b/tools/vt_hw_enc_verify.mm
+new file mode 100644
+index 0000000..e9eb90b
+--- /dev/null
++++ b/tools/vt_hw_enc_verify.mm
+@@ -0,0 +1,701 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Standalone macOS VideoToolbox hardware encoder verification harness for QcomIris (SM8550).
++//
++// Exercises normal and low-latency H.264 / HEVC hardware encoding via public VideoToolbox APIs:
++//   1. Requires hardware acceleration (kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder)
++//      and reads back kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder AFTER
++//      PrepareToEncodeFrames and again after CompleteFrames; software fallback is strictly FAIL.
++//   2. Verifies >= 120/120 frames at 720p60 (NV12 default, optional --p010 for HEVC Main10 10-bit),
++//      explicit VTSessionSetProperty return checking + RealTime readback, non-empty encoded payloads,
++//      sync-frame start, hvcC Main10/10-bit verification, CMTIME_IS_NUMERIC + CMTimeCompare monotonic
++//      PTS, and full inline decode-back via VTDecompressionSession (verifying decoded pixel format,
++//      dimensions, and format-aware NV12/P010 non-constant luma on every frame).
++//   3. Supports paced steady-state latency reporting (P50 / P95 / P99 ms), --unpaced burst testing,
++//      and --duration-sec (per-case seconds) soak runs with wall-clock pacing, minimum-frame check,
++//      per-frame @autoreleasepool, and inline decode verification (zero CMSampleBuffer buildup).
++//
++// Note: This tool verifies VideoToolbox hardware encoding independently; it does NOT test or
++// claim resolution of third-party Computer Use TCC permission loops.
++//
++// Build on macOS (arm64 / arm64e):
++//   clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fobjc-arc \
++//     -framework Foundation -framework CoreFoundation -framework CoreMedia \
++//     -framework CoreVideo -framework VideoToolbox \
++//     tools/vt_hw_enc_verify.mm -o vt_hw_enc_verify
++
++#import <CoreFoundation/CoreFoundation.h>
++#import <CoreMedia/CoreMedia.h>
++#import <CoreVideo/CoreVideo.h>
++#import <Foundation/Foundation.h>
++#import <VideoToolbox/VideoToolbox.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <set>
++#include <thread>
++#include <vector>
++
++namespace {
++
++struct CaseConfig {
++    const char *name;
++    CMVideoCodecType codec;
++    bool lowLatency;
++    OSType pixelFormat;
++    int width;
++    int height;
++    int fps;
++    int frames;
++    int durationSec;
++    bool paced;
++};
++
++struct DecodeContext {
++    int expectedWidth = 0;
++    int expectedHeight = 0;
++    OSType expectedPixelFormat = 0;
++    std::atomic<int> decoded{0};
++    std::atomic<int> errors{0};
++    std::atomic<int> nonConstantFrames{0};
++    CMTime lastPts = kCMTimeInvalid;
++    bool hasLastPts = false;
++    bool ptsMonotonic = true;
++    bool dimsOk = true;
++    bool fmtOk = true;
++    std::mutex mu;
++};
++
++struct EncodeContext {
++    const CaseConfig *cfg = nullptr;
++    DecodeContext decCtx;
++    VTDecompressionSessionRef decSession = nullptr;
++    std::mutex mu;
++    std::vector<double> latencyMs;
++    std::set<std::chrono::steady_clock::time_point *> inFlightTimers;
++    int encoded = 0;
++    int errors = 0;
++    int emptyPayloads = 0;
++    CMTime lastPts = kCMTimeInvalid;
++    bool hasLastPts = false;
++    bool ptsMonotonic = true;
++    bool firstSyncOk = false;
++    bool p010FormatOk = true;
++    bool decInitTried = false;
++    bool decInitOk = false;
++    uint64_t totalBytes = 0;
++
++    void finishAndRelease() {
++        if (decSession) {
++            const OSStatus wst = VTDecompressionSessionWaitForAsynchronousFrames(decSession);
++            if (wst != noErr) decCtx.errors.fetch_add(1, std::memory_order_relaxed);
++            VTDecompressionSessionInvalidate(decSession);
++            CFRelease(decSession);
++            decSession = nullptr;
++        }
++        std::lock_guard<std::mutex> lk(mu);
++        for (auto *tp : inFlightTimers) delete tp;
++        inFlightTimers.clear();
++    }
++};
++
++bool sampleLumaVaries(CVImageBufferRef imageBuffer, OSType expectedFmt, bool &outFmtMatch) {
++    const OSType actualFmt = CVPixelBufferGetPixelFormatType(imageBuffer);
++    outFmtMatch = (actualFmt == expectedFmt);
++    if (!outFmtMatch) return false;
++    if (CVPixelBufferGetPlaneCount(imageBuffer) < 2) return false;
++    if (CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
++        return false;
++    }
++    bool varies = false;
++    const size_t w = CVPixelBufferGetWidthOfPlane(imageBuffer, 0);
++    const size_t h = CVPixelBufferGetHeightOfPlane(imageBuffer, 0);
++    const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0);
++    const auto *base = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 0));
++    const bool isP010 = (actualFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
++    const size_t sampleBytes = isP010 ? 2 : 1;
++    if (base && w >= 16 && h >= 16 && stride >= w * sampleBytes) {
++        const size_t stepY = std::max<size_t>(1, h / 16);
++        const size_t stepX = std::max<size_t>(1, w / 16);
++        if (isP010) {
++            uint16_t minV = 1023, maxV = 0;
++            for (size_t y = 0; y < h; y += stepY) {
++                const uint8_t *row = base + y * stride;
++                for (size_t x = 0; x < w; x += stepX) {
++                    uint16_t word = 0;
++                    memcpy(&word, row + x * 2, sizeof(word));
++                    const uint16_t code10 = static_cast<uint16_t>(word >> 6);
++                    if (code10 < minV) minV = code10;
++                    if (code10 > maxV) maxV = code10;
++                }
++            }
++            varies = (maxV >= minV) && ((maxV - minV) >= 16u);
++        } else {
++            uint8_t minV = 255, maxV = 0;
++            for (size_t y = 0; y < h; y += stepY) {
++                const uint8_t *row = base + y * stride;
++                for (size_t x = 0; x < w; x += stepX) {
++                    const uint8_t v = row[x];
++                    if (v < minV) minV = v;
++                    if (v > maxV) maxV = v;
++                }
++            }
++            varies = (maxV >= minV) && ((maxV - minV) >= 4u);
++        }
++    }
++    CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
++    return varies;
++}
++
++void decodeOutputCallback(void *decompressionOutputRefCon,
++                          void *,
++                          OSStatus status,
++                          VTDecodeInfoFlags,
++                          CVImageBufferRef imageBuffer,
++                          CMTime presentationTimeStamp,
++                          CMTime) {
++    auto *ctx = static_cast<DecodeContext *>(decompressionOutputRefCon);
++    if (status != noErr || !imageBuffer) {
++        ctx->errors.fetch_add(1, std::memory_order_relaxed);
++        return;
++    }
++    const size_t w = CVPixelBufferGetWidth(imageBuffer);
++    const size_t h = CVPixelBufferGetHeight(imageBuffer);
++    bool fmtMatch = false;
++    const bool varies = sampleLumaVaries(imageBuffer, ctx->expectedPixelFormat, fmtMatch);
++    if (varies) ctx->nonConstantFrames.fetch_add(1, std::memory_order_relaxed);
++    std::lock_guard<std::mutex> lk(ctx->mu);
++    if (static_cast<int>(w) != ctx->expectedWidth || static_cast<int>(h) != ctx->expectedHeight) {
++        ctx->dimsOk = false;
++    }
++    if (!fmtMatch) ctx->fmtOk = false;
++    if (!CMTIME_IS_NUMERIC(presentationTimeStamp)) {
++        ctx->ptsMonotonic = false;
++    } else {
++        if (ctx->hasLastPts && CMTimeCompare(presentationTimeStamp, ctx->lastPts) <= 0) {
++            ctx->ptsMonotonic = false;
++        }
++        ctx->lastPts = presentationTimeStamp;
++        ctx->hasLastPts = true;
++    }
++    ctx->decoded.fetch_add(1, std::memory_order_relaxed);
++}
++
++bool sampleIsSync(CMSampleBufferRef sb) {
++    CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
++    if (!atts || CFArrayGetCount(atts) == 0) return true;
++    CFTypeRef elem = CFArrayGetValueAtIndex(atts, 0);
++    if (!elem || CFGetTypeID(elem) != CFDictionaryGetTypeID()) return true;
++    const auto *dict = static_cast<CFDictionaryRef>(elem);
++    CFTypeRef notSync = CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync);
++    if (notSync && CFGetTypeID(notSync) == CFBooleanGetTypeID() &&
++        CFBooleanGetValue(static_cast<CFBooleanRef>(notSync))) {
++        return false;
++    }
++    return true;
++}
++
++bool verifyHvccMain10(CMFormatDescriptionRef fmtDesc) {
++    CFTypeRef atomsRaw = CMFormatDescriptionGetExtension(
++        fmtDesc, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
++    if (!atomsRaw || CFGetTypeID(atomsRaw) != CFDictionaryGetTypeID()) return false;
++    CFTypeRef hvccRaw = CFDictionaryGetValue(static_cast<CFDictionaryRef>(atomsRaw), CFSTR("hvcC"));
++    if (!hvccRaw || CFGetTypeID(hvccRaw) != CFDataGetTypeID()) return false;
++    CFDataRef hvcc = static_cast<CFDataRef>(hvccRaw);
++    if (CFDataGetLength(hvcc) < 19) return false;
++    const uint8_t *b = CFDataGetBytePtr(hvcc);
++    if (!b) return false;
++    const uint8_t version = b[0];
++    const uint8_t profileIdc = b[1] & 0x1fu;
++    const uint8_t chromaFmt = b[16] & 0x3u;
++    const uint8_t lumaDepthMinus8 = b[17] & 0x7u;
++    const uint8_t chromaDepthMinus8 = b[18] & 0x7u;
++    return version == 1u && profileIdc == 2u && chromaFmt == 1u &&
++           lumaDepthMinus8 == 2u && chromaDepthMinus8 == 2u;
++}
++
++void encodeOutputCallback(void *outputCallbackRefCon,
++                          void *sourceFrameRefCon,
++                          OSStatus status,
++                          VTEncodeInfoFlags,
++                          CMSampleBufferRef sampleBuffer) {
++    auto *ctx = static_cast<EncodeContext *>(outputCallbackRefCon);
++    auto *t0 = static_cast<std::chrono::steady_clock::time_point *>(sourceFrameRefCon);
++    const auto t1 = std::chrono::steady_clock::now();
++    VTDecompressionSessionRef decToUse = nullptr;
++    {
++        std::lock_guard<std::mutex> lk(ctx->mu);
++        double dtMs = 0.0;
++        if (t0) {
++            dtMs = std::chrono::duration<double, std::milli>(t1 - *t0).count();
++            ctx->inFlightTimers.erase(t0);
++            delete t0;
++        }
++        if (status != noErr || !sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) {
++            ++ctx->errors;
++            return;
++        }
++        CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sampleBuffer);
++        const size_t dataLen = bb ? CMBlockBufferGetDataLength(bb) : 0;
++        if (dataLen == 0) {
++            ++ctx->emptyPayloads;
++            return;
++        }
++        ctx->totalBytes += dataLen;
++        const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
++        if (!CMTIME_IS_NUMERIC(pts)) {
++            ctx->ptsMonotonic = false;
++        } else {
++            if (ctx->hasLastPts && CMTimeCompare(pts, ctx->lastPts) <= 0) {
++                ctx->ptsMonotonic = false;
++            }
++            ctx->lastPts = pts;
++            ctx->hasLastPts = true;
++        }
++        ctx->latencyMs.push_back(dtMs);
++        if (ctx->encoded == 0) {
++            ctx->firstSyncOk = sampleIsSync(sampleBuffer);
++            ctx->decInitTried = true;
++            CMFormatDescriptionRef fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer);
++            const bool isP010 = (ctx->cfg->pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
++            if (!fmtDesc) {
++                ctx->decInitOk = false;
++                ctx->p010FormatOk = !isP010;
++            } else {
++                ctx->p010FormatOk = (!isP010) || verifyHvccMain10(fmtDesc);
++                CFMutableDictionaryRef dstAttrs = CFDictionaryCreateMutable(
++                    kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++                const int32_t dstFmtNum = static_cast<int32_t>(ctx->cfg->pixelFormat);
++                CFNumberRef cfDstFmt = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &dstFmtNum);
++                CFDictionarySetValue(dstAttrs, kCVPixelBufferPixelFormatTypeKey, cfDstFmt);
++                CFRelease(cfDstFmt);
++                VTDecompressionOutputCallbackRecord decCb = {decodeOutputCallback, &ctx->decCtx};
++                OSStatus decSt = VTDecompressionSessionCreate(
++                    kCFAllocatorDefault, fmtDesc, nullptr, dstAttrs, &decCb, &ctx->decSession);
++                CFRelease(dstAttrs);
++                ctx->decInitOk = (decSt == noErr && ctx->decSession != nullptr);
++            }
++        }
++        ++ctx->encoded;
++        decToUse = ctx->decSession;
++    }
++    // Decode every encoded sample inline (no CMSampleBufferRef retention across long soak runs).
++    if (decToUse) {
++        const OSStatus ds = VTDecompressionSessionDecodeFrame(decToUse, sampleBuffer, 0, nullptr, nullptr);
++        if (ds != noErr) ctx->decCtx.errors.fetch_add(1, std::memory_order_relaxed);
++    }
++}
++
++bool fillTestFrame(CVPixelBufferRef pb, int frameIndex, const CaseConfig &cfg) {
++    if (!pb) return false;
++    if (CVPixelBufferGetPixelFormatType(pb) != cfg.pixelFormat) return false;
++    if (CVPixelBufferGetPlaneCount(pb) < 2) return false;
++    if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) return false;
++
++    const size_t yW = CVPixelBufferGetWidthOfPlane(pb, 0);
++    const size_t yH = CVPixelBufferGetHeightOfPlane(pb, 0);
++    const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
++    auto *yBase = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
++
++    const size_t uvW = CVPixelBufferGetWidthOfPlane(pb, 1);
++    const size_t uvH = CVPixelBufferGetHeightOfPlane(pb, 1);
++    const size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
++    auto *uvBase = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
++
++    const bool isP010 = (cfg.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
++    const size_t sampleBytes = isP010 ? 2 : 1;
++    const size_t reqW = static_cast<size_t>(cfg.width);
++    const size_t reqH = static_cast<size_t>(cfg.height);
++    const size_t reqUvW = (reqW + 1u) / 2u;
++    const size_t reqUvH = (reqH + 1u) / 2u;
++    bool ok = (yBase != nullptr && uvBase != nullptr &&
++               yW >= reqW && yH >= reqH && uvW >= reqUvW && uvH >= reqUvH &&
++               yStride >= yW * sampleBytes && uvStride >= uvW * 2 * sampleBytes);
++
++    if (ok) {
++        if (isP010) {
++            for (size_t y = 0; y < yH; ++y) {
++                uint8_t *row = yBase + y * yStride;
++                for (size_t x = 0; x < yW; ++x) {
++                    const uint16_t code10 = static_cast<uint16_t>(64u + ((y + x / 8u + static_cast<size_t>(frameIndex) * 5u) % 876u));
++                    const uint16_t word = static_cast<uint16_t>(code10 << 6);
++                    memcpy(row + x * 2, &word, sizeof(word));
++                }
++            }
++            const uint16_t neutralChroma = static_cast<uint16_t>(512u << 6);
++            for (size_t y = 0; y < uvH; ++y) {
++                uint8_t *row = uvBase + y * uvStride;
++                for (size_t x = 0; x < uvW * 2; ++x) {
++                    memcpy(row + x * 2, &neutralChroma, sizeof(neutralChroma));
++                }
++            }
++        } else {
++            for (size_t y = 0; y < yH; ++y) {
++                uint8_t *row = yBase + y * yStride;
++                const uint8_t base = static_cast<uint8_t>(16u + ((y + static_cast<size_t>(frameIndex) * 3u) % 200u));
++                for (size_t x = 0; x < yW; ++x) {
++                    row[x] = static_cast<uint8_t>(16u + ((base + (x / 8u)) % 219u));
++                }
++            }
++            for (size_t y = 0; y < uvH; ++y) {
++                uint8_t *row = uvBase + y * uvStride;
++                memset(row, 128, uvW * 2);
++            }
++        }
++    }
++    CVPixelBufferUnlockBaseAddress(pb, 0);
++    return ok;
++}
++
++double percentileSorted(const std::vector<double> &sorted, double p) {
++    if (sorted.empty()) return 0.0;
++    const double idx = (p / 100.0) * static_cast<double>(sorted.size() - 1);
++    const size_t lo = static_cast<size_t>(std::floor(idx));
++    const size_t hi = static_cast<size_t>(std::ceil(idx));
++    if (lo == hi) return sorted[lo];
++    const double frac = idx - static_cast<double>(lo);
++    return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
++}
++
++bool readBoolProperty(VTSessionRef session, CFStringRef key, bool &outVal, OSStatus &outStatus) {
++    CFTypeRef raw = nullptr;
++    outStatus = VTSessionCopyProperty(session, key, kCFAllocatorDefault, &raw);
++    if (outStatus != noErr || !raw) {
++        if (raw) CFRelease(raw);
++        return false;
++    }
++    const bool isBool = (CFGetTypeID(raw) == CFBooleanGetTypeID());
++    if (isBool) outVal = CFBooleanGetValue(static_cast<CFBooleanRef>(raw));
++    CFRelease(raw);
++    return isBool;
++}
++
++bool parsePositiveInt(const char *s, int minVal, int maxVal, int &out) {
++    if (!s || s[0] < '0' || s[0] > '9') return false;
++    errno = 0;
++    char *end = nullptr;
++    const long v = strtol(s, &end, 10);
++    if (errno != 0 || !end || *end != '\0' || v < minVal || v > maxVal) return false;
++    out = static_cast<int>(v);
++    return true;
++}
++
++bool runCase(const CaseConfig &cfg) {
++    const bool isP010 = (cfg.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
++
++    CFMutableDictionaryRef encSpec = CFDictionaryCreateMutable(
++        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    CFDictionarySetValue(encSpec, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, kCFBooleanTrue);
++    if (cfg.lowLatency) {
++        if (@available(macOS 11.3, *)) {
++            CFDictionarySetValue(encSpec, kVTVideoEncoderSpecification_EnableLowLatencyRateControl, kCFBooleanTrue);
++        } else {
++            fprintf(stderr, "[FAIL] %s: macOS 11.3+ required for EnableLowLatencyRateControl\n", cfg.name);
++            CFRelease(encSpec);
++            return false;
++        }
++    }
++
++    CFMutableDictionaryRef srcAttrs = CFDictionaryCreateMutable(
++        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    const int32_t fmtNum = static_cast<int32_t>(cfg.pixelFormat);
++    CFNumberRef cfFmt = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmtNum);
++    CFDictionarySetValue(srcAttrs, kCVPixelBufferPixelFormatTypeKey, cfFmt);
++    CFDictionaryRef emptyDict = CFDictionaryCreate(
++        kCFAllocatorDefault, nullptr, nullptr, 0,
++        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    CFDictionarySetValue(srcAttrs, kCVPixelBufferIOSurfacePropertiesKey, emptyDict);
++    CFRelease(cfFmt);
++
++    EncodeContext encCtx;
++    encCtx.cfg = &cfg;
++    encCtx.decCtx.expectedWidth = cfg.width;
++    encCtx.decCtx.expectedHeight = cfg.height;
++    encCtx.decCtx.expectedPixelFormat = cfg.pixelFormat;
++
++    VTCompressionSessionRef session = nullptr;
++    OSStatus st = VTCompressionSessionCreate(
++        kCFAllocatorDefault, cfg.width, cfg.height, cfg.codec,
++        encSpec, srcAttrs, kCFAllocatorDefault,
++        encodeOutputCallback, &encCtx, &session);
++    CFRelease(encSpec);
++    CFRelease(srcAttrs);
++
++    auto cleanupSession = [&](bool drain) {
++        if (session) {
++            if (drain) (void)VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
++            VTCompressionSessionInvalidate(session);
++            CFRelease(session);
++            session = nullptr;
++        }
++        encCtx.finishAndRelease();
++        if (emptyDict) { CFRelease(emptyDict); emptyDict = nullptr; }
++    };
++
++    if (st != noErr || !session) {
++        fprintf(stderr, "[FAIL] %s: VTCompressionSessionCreate failed (OSStatus=%d)\n", cfg.name, (int)st);
++        cleanupSession(false);
++        return false;
++    }
++
++    auto setChecked = [&](CFStringRef key, CFTypeRef val, const char *label) -> bool {
++        const OSStatus s = VTSessionSetProperty(session, key, val);
++        if (s != noErr) {
++            fprintf(stderr, "[FAIL] %s: VTSessionSetProperty(%s) failed (OSStatus=%d)\n", cfg.name, label, (int)s);
++            return false;
++        }
++        return true;
++    };
++
++    bool propsOk = setChecked(kVTCompressionPropertyKey_RealTime,
++                              cfg.lowLatency ? kCFBooleanTrue : kCFBooleanFalse, "RealTime") &&
++                   setChecked(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, "AllowFrameReordering");
++    if (propsOk) {
++        const int32_t bitrate = 4000000;
++        CFNumberRef cfBitrate = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
++        propsOk = setChecked(kVTCompressionPropertyKey_AverageBitRate, cfBitrate, "AverageBitRate");
++        CFRelease(cfBitrate);
++    }
++    if (propsOk) {
++        const int32_t fpsNum = cfg.fps;
++        CFNumberRef cfFps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fpsNum);
++        propsOk = setChecked(kVTCompressionPropertyKey_ExpectedFrameRate, cfFps, "ExpectedFrameRate");
++        CFRelease(cfFps);
++    }
++    if (propsOk && isP010 && cfg.codec == kCMVideoCodecType_HEVC) {
++        propsOk = setChecked(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel, "ProfileLevel(Main10)");
++    }
++    if (!propsOk) {
++        cleanupSession(false);
++        return false;
++    }
++
++    st = VTCompressionSessionPrepareToEncodeFrames(session);
++    if (st != noErr) {
++        fprintf(stderr, "[FAIL] %s: PrepareToEncodeFrames failed (OSStatus=%d)\n", cfg.name, (int)st);
++        cleanupSession(false);
++        return false;
++    }
++
++    // Verify UsingHardwareAcceleratedVideoEncoder AFTER PrepareToEncodeFrames (software fallback strictly FAIL).
++    bool isHw = false;
++    OSStatus hwSt = noErr;
++    if (!readBoolProperty(session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, isHw, hwSt) || !isHw) {
++        fprintf(stderr, "[FAIL] %s: UsingHardwareAcceleratedVideoEncoder is FALSE after Prepare (st=%d) — software fallback rejected\n",
++                cfg.name, (int)hwSt);
++        cleanupSession(false);
++        return false;
++    }
++    {
++        bool rtActual = !cfg.lowLatency;
++        OSStatus rtSt = noErr;
++        if (!readBoolProperty(session, kVTCompressionPropertyKey_RealTime, rtActual, rtSt) || rtActual != cfg.lowLatency) {
++            fprintf(stderr, "[FAIL] %s: RealTime property readback mismatch (got=%d expected=%d st=%d)\n",
++                    cfg.name, rtActual ? 1 : 0, cfg.lowLatency ? 1 : 0, (int)rtSt);
++            cleanupSession(false);
++            return false;
++        }
++    }
++
++    CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
++    CFMutableDictionaryRef fallbackAttrs = CFDictionaryCreateMutable(
++        kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    CFDictionarySetValue(fallbackAttrs, kCVPixelBufferIOSurfacePropertiesKey, emptyDict);
++
++    const auto startWall = std::chrono::steady_clock::now();
++    const auto frameInterval = std::chrono::microseconds(1000000 / cfg.fps);
++    int64_t submitted = 0;
++    const int64_t maxFrames = (cfg.durationSec > 0)
++        ? (static_cast<int64_t>(cfg.durationSec) * static_cast<int64_t>(cfg.fps))
++        : static_cast<int64_t>(cfg.frames);
++
++    for (int64_t i = 0; i < maxFrames; ++i) {
++        @autoreleasepool {
++            if (cfg.durationSec > 0) {
++                const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
++                    std::chrono::steady_clock::now() - startWall).count();
++                if (elapsed >= cfg.durationSec) break;
++            }
++            if (cfg.paced && i > 0) {
++                const auto nextDue = startWall + frameInterval * i;
++                if (std::chrono::steady_clock::now() < nextDue) {
++                    std::this_thread::sleep_until(nextDue);
++                }
++            }
++            CVPixelBufferRef pb = nullptr;
++            if (pool) {
++                st = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
++            } else {
++                st = CVPixelBufferCreate(kCFAllocatorDefault, cfg.width, cfg.height, cfg.pixelFormat, fallbackAttrs, &pb);
++            }
++            if (st != noErr || !pb) {
++                fprintf(stderr, "[FAIL] %s: CVPixelBuffer allocation failed at frame %lld (OSStatus=%d)\n",
++                        cfg.name, static_cast<long long>(i), (int)st);
++                CFRelease(fallbackAttrs);
++                cleanupSession(true);
++                return false;
++            }
++            if (!fillTestFrame(pb, static_cast<int>(i), cfg)) {
++                fprintf(stderr, "[FAIL] %s: CVPixelBuffer format/plane/stride mismatch at frame %lld (got fmt=0x%08x)\n",
++                        cfg.name, static_cast<long long>(i), static_cast<unsigned>(CVPixelBufferGetPixelFormatType(pb)));
++                CVPixelBufferRelease(pb);
++                CFRelease(fallbackAttrs);
++                cleanupSession(true);
++                return false;
++            }
++            const CMTime pts = CMTimeMake(i * 1001, cfg.fps * 1001);
++            const CMTime dur = CMTimeMake(1001, cfg.fps * 1001);
++            auto *t0 = new std::chrono::steady_clock::time_point(std::chrono::steady_clock::now());
++            {
++                std::lock_guard<std::mutex> lk(encCtx.mu);
++                encCtx.inFlightTimers.insert(t0);
++            }
++            st = VTCompressionSessionEncodeFrame(session, pb, pts, dur, nullptr, t0, nullptr);
++            CVPixelBufferRelease(pb);
++            if (st != noErr) {
++                bool erased = false;
++                {
++                    std::lock_guard<std::mutex> lk(encCtx.mu);
++                    erased = (encCtx.inFlightTimers.erase(t0) > 0);
++                }
++                if (erased) delete t0;
++                fprintf(stderr, "[FAIL] %s: EncodeFrame(%lld) failed (OSStatus=%d)\n",
++                        cfg.name, static_cast<long long>(i), (int)st);
++                CFRelease(fallbackAttrs);
++                cleanupSession(true);
++                return false;
++            }
++            ++submitted;
++        }
++    }
++    CFRelease(fallbackAttrs);
++
++    st = VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
++    bool isHwAfter = false;
++    OSStatus hwAfterSt = noErr;
++    const bool hwStillOk = (st == noErr) &&
++        readBoolProperty(session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, isHwAfter, hwAfterSt) &&
++        isHwAfter;
++    VTCompressionSessionInvalidate(session);
++    CFRelease(session);
++    session = nullptr;
++    if (emptyDict) { CFRelease(emptyDict); emptyDict = nullptr; }
++
++    encCtx.finishAndRelease();
++
++    if (st != noErr || !hwStillOk) {
++        fprintf(stderr, "[FAIL] %s: CompleteFrames or post-encode HW verify failed (st=%d, hw=%d, hwAfterSt=%d)\n",
++                cfg.name, (int)st, isHwAfter ? 1 : 0, (int)hwAfterSt);
++        return false;
++    }
++
++    const int decodedCount = encCtx.decCtx.decoded.load(std::memory_order_acquire);
++    const int decodeErrors = encCtx.decCtx.errors.load(std::memory_order_acquire);
++    const int nonConstDecoded = encCtx.decCtx.nonConstantFrames.load(std::memory_order_acquire);
++    bool decodePtsOk = false, decodeDimsOk = false, decodeFmtOk = false;
++    {
++        std::lock_guard<std::mutex> lk(encCtx.decCtx.mu);
++        decodePtsOk = encCtx.decCtx.ptsMonotonic;
++        decodeDimsOk = encCtx.decCtx.dimsOk;
++        decodeFmtOk = encCtx.decCtx.fmtOk;
++    }
++
++    std::sort(encCtx.latencyMs.begin(), encCtx.latencyMs.end());
++    const double p50 = percentileSorted(encCtx.latencyMs, 50.0);
++    const double p95 = percentileSorted(encCtx.latencyMs, 95.0);
++    const double p99 = percentileSorted(encCtx.latencyMs, 99.0);
++
++    const int64_t minRequiredFrames = (cfg.durationSec > 0)
++        ? std::max<int64_t>(1, (static_cast<int64_t>(cfg.durationSec) * cfg.fps) / 2)
++        : static_cast<int64_t>(cfg.frames);
++    const bool encOk = (submitted >= minRequiredFrames) && (encCtx.encoded == submitted) &&
++                       (encCtx.errors == 0) && (encCtx.emptyPayloads == 0) &&
++                       encCtx.ptsMonotonic;
++    const bool decOk = encCtx.decInitTried && encCtx.decInitOk && encCtx.firstSyncOk && encCtx.p010FormatOk &&
++                       (decodedCount == submitted) && (decodeErrors == 0) &&
++                       decodePtsOk && decodeDimsOk && decodeFmtOk && (nonConstDecoded == submitted);
++    const bool pass = encOk && decOk;
++
++    printf("[%s] %s: hw=%d frames=%d/%lld decoded=%d/%lld bytes=%llu sync0=%d p010_ok=%d "
++           "pts_mono=%d dec_pts_mono=%d dims_ok=%d fmt_ok=%d luma_ok=%d/%lld enc_err=%d dec_err=%d "
++           "lat_ms(p50=%.2f p95=%.2f p99=%.2f)\n",
++           pass ? "PASS" : "FAIL", cfg.name,
++           (isHw && isHwAfter) ? 1 : 0,
++           encCtx.encoded, static_cast<long long>(submitted),
++           decodedCount, static_cast<long long>(submitted),
++           static_cast<unsigned long long>(encCtx.totalBytes),
++           encCtx.firstSyncOk ? 1 : 0, encCtx.p010FormatOk ? 1 : 0,
++           encCtx.ptsMonotonic ? 1 : 0, decodePtsOk ? 1 : 0,
++           decodeDimsOk ? 1 : 0, decodeFmtOk ? 1 : 0,
++           nonConstDecoded, static_cast<long long>(submitted),
++           encCtx.errors, decodeErrors, p50, p95, p99);
++    return pass;
++}
++
++}  // namespace
++
++int main(int argc, char **argv) {
++    @autoreleasepool {
++        int frames = 120;
++        int durationSec = 0;
++        bool sawFrames = false;
++        bool sawDuration = false;
++        bool testP010 = false;
++        bool paced = true;
++        for (int i = 1; i < argc; ++i) {
++            if (strcmp(argv[i], "--frames") == 0) {
++                if (i + 1 >= argc || !parsePositiveInt(argv[++i], 1, 1000000, frames)) {
++                    fprintf(stderr, "Invalid --frames value (expected integer in 1..1000000)\n");
++                    return 2;
++                }
++                sawFrames = true;
++            } else if (strcmp(argv[i], "--duration-sec") == 0) {
++                // Per-case soak duration in seconds (4 cases default; 6 cases with --p010).
++                if (i + 1 >= argc || !parsePositiveInt(argv[++i], 1, 86400, durationSec)) {
++                    fprintf(stderr, "Invalid --duration-sec value (expected per-case seconds in 1..86400)\n");
++                    return 2;
++                }
++                sawDuration = true;
++            } else if (strcmp(argv[i], "--p010") == 0) {
++                testP010 = true;
++            } else if (strcmp(argv[i], "--unpaced") == 0) {
++                paced = false;
++            } else {
++                fprintf(stderr, "Unknown argument: %s\n", argv[i]);
++                return 2;
++            }
++        }
++        if (sawFrames && sawDuration) {
++            fprintf(stderr, "Cannot combine --frames and --duration-sec (specify one)\n");
++            return 2;
++        }
++
++        std::vector<CaseConfig> cases = {
++            {"h264_normal_720p60_nv12", kCMVideoCodecType_H264, false, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 1280, 720, 60, frames, durationSec, paced},
++            {"h264_lowlat_720p60_nv12", kCMVideoCodecType_H264, true,  kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 1280, 720, 60, frames, durationSec, paced},
++            {"hevc_normal_720p60_nv12", kCMVideoCodecType_HEVC, false, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 1280, 720, 60, frames, durationSec, paced},
++            {"hevc_lowlat_720p60_nv12", kCMVideoCodecType_HEVC, true,  kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 1280, 720, 60, frames, durationSec, paced},
++        };
++        if (testP010) {
++            cases.push_back({"hevc_normal_720p60_p010", kCMVideoCodecType_HEVC, false, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 1280, 720, 60, frames, durationSec, paced});
++            cases.push_back({"hevc_lowlat_720p60_p010", kCMVideoCodecType_HEVC, true,  kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 1280, 720, 60, frames, durationSec, paced});
++        }
++
++        int passed = 0;
++        for (const auto &c : cases) {
++            @autoreleasepool {
++                if (runCase(c)) ++passed;
++            }
++        }
++        printf("SUMMARY: %d/%zu cases passed (hardware-required, zero software fallback)\n",
++               passed, cases.size());
++        return (passed == static_cast<int>(cases.size())) ? 0 : 1;
++    }
++}
+diff --git a/tools/vt_hw_enc_verify.sh b/tools/vt_hw_enc_verify.sh
+new file mode 100755
+index 0000000..8643e0b
+--- /dev/null
++++ b/tools/vt_hw_enc_verify.sh
+@@ -0,0 +1,129 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Build and run the standalone macOS VideoToolbox hardware encoder verifier (tools/vt_hw_enc_verify.mm)
++# and cross-check live kernel QcomIris encoder counters via `sysctl -n kern.unixnu_disp_diag`.
++#
++# Usage on physical Sheng macOS (or Apple Silicon macOS for host harness check):
++#   bash tools/vt_hw_enc_verify.sh [--frames 120] [--p010] [--duration-sec 450] [--unpaced]
++#   Note: --duration-sec is PER CASE (4 cases default = 4x duration; 6 cases with --p010 = 6x duration;
++#         e.g., --duration-sec 450 runs a 30-minute total soak across 4 NV12 cases).
++set -euo pipefail
++
++SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
++TMP_BASE="${TMPDIR:-/tmp}"
++TMP_BASE="${TMP_BASE%/}"
++OUT_BIN="$(mktemp "$TMP_BASE/vt_hw_enc_verify.XXXXXX")"
++trap 'rm -f "$OUT_BIN"' EXIT
++
++clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fobjc-arc \
++  -framework Foundation -framework CoreFoundation -framework CoreMedia \
++  -framework CoreVideo -framework VideoToolbox \
++  "$SCRIPT_DIR/vt_hw_enc_verify.mm" -o "$OUT_BIN"
++
++HAS_DIAG=0
++if sysctl kern.unixnu_disp_diag >/dev/null 2>&1; then
++  HAS_DIAG=1
++fi
++
++read_vt_enc_row() {
++  sysctl -n kern.unixnu_disp_diag 2>/dev/null | grep '^\[video vt enc\]' || true
++}
++
++BEFORE="$(read_vt_enc_row)"
++echo "KERNEL_VT_ENC_BEFORE: ${BEFORE:-<not present on this kernel>}"
++
++set +e
++"$OUT_BIN" "$@"
++RC=$?
++set -e
++
++AFTER="$(read_vt_enc_row)"
++echo "KERNEL_VT_ENC_AFTER:  ${AFTER:-<not present on this kernel>}"
++
++if [ "$RC" -ne 0 ]; then
++  echo "VT_HW_ENC_VERIFY=FAIL (exit=$RC)"
++  exit "$RC"
++fi
++
++# Cross-check parsed numeric counter deltas when running on a UniXNU kernel.
++python3 - "$HAS_DIAG" "$BEFORE" "$AFTER" "$@" <<'PY'
++import re, sys
++
++has_diag = sys.argv[1] == "1"
++before_s = sys.argv[2].strip()
++after_s = sys.argv[3].strip()
++args = sys.argv[4:]
++
++frames = 120
++duration = 0
++p010 = False
++i = 0
++while i < len(args):
++    if args[i] == "--frames" and i + 1 < len(args):
++        frames = int(args[i + 1]); i += 2
++    elif args[i] == "--duration-sec" and i + 1 < len(args):
++        duration = int(args[i + 1]); i += 2
++    elif args[i] == "--p010":
++        p010 = True; i += 1
++    else:
++        i += 1
++
++cases = 6 if p010 else 4
++ll_cases = 3 if p010 else 2
++min_per_case = max(1, (duration * 60) // 2) if duration > 0 else frames
++
++ROW_RE = re.compile(
++    r"\[video vt enc\]\s+sessions=(\d+)\s+in=(\d+)\s+out=(\d+)\s+lowlat=(\d+)\s+err=(\d+)\s+drop=(\d+)"
++)
++
++def parse_row(s):
++    m = ROW_RE.fullmatch(s)
++    if not m:
++        return None
++    return tuple(int(g) for g in m.groups())
++
++if not has_diag:
++    print("KERNEL_VT_ENC_CROSSCHECK=SKIP (non-UniXNU kernel: kern.unixnu_disp_diag absent)")
++    sys.exit(0)
++
++if not before_s and not after_s:
++    print("VT_HW_ENC_VERIFY=FAIL (UniXNU kernel present but [video vt enc] telemetry row missing; encoder likely built OFF)")
++    sys.exit(2)
++
++if not before_s or not after_s:
++    print("VT_HW_ENC_VERIFY=FAIL ([video vt enc] row missing in BEFORE or AFTER snapshot)")
++    sys.exit(2)
++
++b = parse_row(before_s)
++a = parse_row(after_s)
++if b is None or a is None:
++    print(f"VT_HW_ENC_VERIFY=FAIL (unparseable [video vt enc] row: before={before_s!r} after={after_s!r})")
++    sys.exit(2)
++
++ds, din, dout, dll, derr, ddrop = (a[k] - b[k] for k in range(6))
++print(f"KERNEL_VT_ENC_DELTA: sessions=+{ds} in=+{din} out=+{dout} lowlat=+{dll} err=+{derr} drop=+{ddrop}")
++
++errors = []
++if ds < cases:
++    errors.append(f"sessions delta {ds} < {cases}")
++if din < cases * min_per_case:
++    errors.append(f"in delta {din} < {cases * min_per_case}")
++if dout < cases * min_per_case:
++    errors.append(f"out delta {dout} < {cases * min_per_case}")
++if dout < din:
++    errors.append(f"out delta {dout} < in delta {din} (silent frame loss)")
++if dll < ll_cases * min_per_case:
++    errors.append(f"lowlat delta {dll} < {ll_cases * min_per_case}")
++if derr != 0:
++    errors.append(f"err delta {derr} != 0")
++if ddrop != 0:
++    errors.append(f"drop delta {ddrop} != 0")
++
++if errors:
++    print("VT_HW_ENC_VERIFY=FAIL (" + "; ".join(errors) + ")")
++    sys.exit(2)
++
++print("KERNEL_VT_ENC_CROSSCHECK=PASS")
++PY
++
++echo "VT_HW_ENC_VERIFY=PASS"
+-- 
+2.56.0.windows.3
+

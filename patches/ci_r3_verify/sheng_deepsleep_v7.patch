@@ -1,0 +1,1581 @@
+From 56c1aea52b4e2c16ee6707c98290e524cc56d692 Mon Sep 17 00:00:00 2001
+From: beautyliuliuligithub <beautyliuliuligithub@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:32:38 +0800
+Subject: [PATCH] package: wire deep-sleep quiesce hooks, MM1 zero-vote, ALS
+ HID & empty-USB wake suppression
+
+Board-side deep-sleep quiesce wiring for SM8550 (sheng) addressing #358 (CXSD/DDR
+residency) and empty-port USB phantom wakeups, designed to pair with the companion
+UniXNU/QcomDwc3 PR (which implements the weak-imported qcom_dwc3_sleep_quiesce /
+qcom_dwc3_sleep_wake RPMh xo.lvl/SN2 hooks under AppsSmmuLock):
+
+1. ShengSleep.cpp / ShengSleep.h:
+   - Export sheng_system_sleep_gen (published before sheng_system_sleeping=1),
+     sheng_sleep_quiesce_mask, and sheng_usb_sleep_quiescing.
+   - Clear sheng_sleep_quiesce_mask at WillSleep entry and on WillNotSleep/HasPoweredOn;
+     preserve sheng_usb_sleep_quiescing across dark-wake re-sleep or failed USB wake
+     (rc < 0) until qcom_dwc3_sleep_wake() returns >= 0.
+   - Quiesce ALS -> AUDIO -> BT -> GPU -> CPUFREQ -> VIDEO -> AWDL -> WIFI -> DP ->
+     DISPLAY -> USB (last), publishing sheng_usb_sleep_quiescing=1 before calling
+     qcom_dwc3_sleep_quiesce().
+   - Call qcom_dwc3_sleep_wake() first on WillNotSleep/WillPowerOn/HasPoweredOn
+     while sheng_system_sleeping is still 1.
+
+2. VideoProbe.cpp:
+   - Drop SM8550 MM1 BCM bus vote using commit=1, valid=0 (0x40000000u) when VPU is
+     powered off (suspended or QcomIrisCoreDeinit), keeping mmcx.lvl/mxc.lvl raised.
+   - Guard all TCS 2 paths (setMm1Vote enable/disable and vote()) on
+     sheng_usb_sleep_quiescing==0 inside AppsSmmuLock to eliminate TCS 2 races.
+   - Track v.initializing across waitInit() so sheng_video_sleep_quiesce() and
+     workThread never power off the VPU mid-firmware-init.
+   - Separate rail voting from MM1 voting in vote() and clear mm1Active/mm1DisableConfirmed
+     on post-trigger kRpmhTimeout so retries and sleep zero-votes recover cleanly.
+
+3. ShengBattery.cpp:
+   - Snapshot isSystemSleeping() and ucsiExplicitlyDisconnected() once per publish()
+     and evaluate phantomSleepAttach BEFORE sheng_battmgr_ac_debounce() so empty-port
+     phantom glitches never poison acDebounce.effective, lastExternal, or IORegistry.
+   - Replay VBUS, AC properties, lastExternal, root domain AC state, thermal timer,
+     and refresh on UCSI bit 19 == 1 confirmation (even when WakeOnAC=0), gating only
+     requestUserActive() on WakeOnAC.
+   - Guard chargeThermalAction() isSystemSleeping() under XNU_TARGET_OS_OSX so
+     non-macOS builds compile cleanly.
+
+4. ShengAlsHidService.cpp / ShengAlsHidCore.h:
+   - Quiesce ALS HID dispatch during sleep without touching native_als_hid_stats[7]
+     (#377 True Tone isolation); serialize timer arming/quiesce/stop under workLoop.
+
+Host verification (Linux x86_64 GCC ASan+UBSan; arm64e kext compile, cross-repo
+QcomDwc3 ABI link, and 3x8h/30-lid device acceptance PENDING):
+- sheng_sleep_host: 527 checks + real ShengSleep.cpp integration: 63 checks PASS
+- check-battery-host.py: 25 tokens + 16762 checks PASS
+- lid_clamshell_host: 111 checks, power_bus_host: 14 checks, qsh_als_host: 195 checks PASS
+- als_hid_host (real ShengAlsHidService.cpp): 24 checks PASS
+- video_mm1_host (behavioral mirror linked to real QcomRpmh.c + IrisCore.c): 35 checks PASS
+- battery_sleep_host (behavioral mirror linked to real ShengBattmgr.c): 26 checks PASS
+- Negative control (MM1 0x60000000u valid=1): fails with exit=1
+- Freestanding C11/C++17 (-Werror -Wpedantic): PASS
+---
+ package/ShengAlsHidCore.h         |   7 +
+ package/ShengAlsHidService.cpp    | 217 +++++++++++++++++++++++++++---
+ package/ShengBattery.cpp          | 214 +++++++++++++++++++++++++----
+ package/ShengSleep.cpp            |  76 +++++++++--
+ package/ShengSleep.h              |  98 ++++++++++++++
+ package/VideoProbe.cpp            | 206 +++++++++++++++++++++++++---
+ package/tests/qsh_als_host.c      |   5 +
+ package/tests/sheng_sleep_host.c  |  67 +++++++++
+ scripts/check-sheng-sleep-host.py | 134 ++++++++++++++++--
+ 9 files changed, 938 insertions(+), 86 deletions(-)
+
+diff --git a/package/ShengAlsHidCore.h b/package/ShengAlsHidCore.h
+index ebfde42..98b84e7 100644
+--- a/package/ShengAlsHidCore.h
++++ b/package/ShengAlsHidCore.h
+@@ -57,6 +57,13 @@ static inline void sheng_als_hid_filter_set_interval(ShengAlsHidFilter *f, uint3
+     f->report_interval_us = sheng_als_clamp_report_interval_us(interval_us);
+ }
+ 
++/* Returns 1 when ALS HID dispatch is permitted (never while system sleep is active,
++ * preventing post-WillSleep lux changes from aborting macOS sleep via HID activity). */
++static inline int sheng_als_hid_should_dispatch(uint32_t system_sleeping)
++{
++    return system_sleeping == 0u ? 1 : 0;
++}
++
+ /* Returns 1 when a HID ALS event should be dispatched to IOHIDEventService clients:
+  * always on the first valid sample, whenever integer lux changes, or once per report interval. */
+ static inline int sheng_als_hid_filter_accept(ShengAlsHidFilter *f, uint32_t lux, uint64_t now_ms)
+diff --git a/package/ShengAlsHidService.cpp b/package/ShengAlsHidService.cpp
+index 516d4e4..7e5d055 100644
+--- a/package/ShengAlsHidService.cpp
++++ b/package/ShengAlsHidService.cpp
+@@ -20,12 +20,16 @@
+ #include "ShengAlsHidCore.h"
+ 
+ // [0] stage (0=off, 1=started, <0=err), [1] reports_in, [2] events_dispatched, [3] copy_events,
+-// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] reserved
++// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] reserved (kept free for True Tone)
+ extern "C" {
+ volatile int32_t native_als_hid_stats[8];
++// Separate sleep-suppression counter (avoids colliding with native_als_hid_stats[7]).
++volatile uint32_t native_als_hid_sleep_suppressed;
++extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+ }
+ 
+ class ShengAlsHidService;
++static IOSimpleLock *volatile gAlsHidLock = nullptr;
+ static ShengAlsHidService *volatile gAlsHidService = nullptr;
+ 
+ class ShengAlsHidService : public IOHIDEventService {
+@@ -43,6 +47,7 @@ class ShengAlsHidService : public IOHIDEventService {
+     uint32_t lastLux = 0u;
+     bool pendingValid = false;
+     bool hasSample = false;
++    bool stopping = false;
+ 
+     static uint64_t nowMs() {
+         uint64_t ns = 0;
+@@ -69,23 +74,48 @@ class ShengAlsHidService : public IOHIDEventService {
+         if (self) self->flushPending();
+     }
+ 
++    static uint32_t sleepingFlag() {
++        return (&sheng_system_sleeping != nullptr)
++                   ? __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)
++                   : 0u;
++    }
++
+     void flushPending() {
+         if (!stateLock) return;
+         uint32_t mlux = 0u;
+         bool valid = false;
++        bool suppressed = false;
+         IOLockLock(stateLock);
+-        if (pendingValid) {
++        if (stopping) {
++            pendingValid = false;
++        } else if (!sheng_als_hid_should_dispatch(sleepingFlag())) {
++            suppressed = pendingValid;
++            pendingValid = false;
++        } else if (pendingValid) {
+             mlux = pendingMlux;
+             pendingValid = false;
+             valid = true;
+         }
+         IOLockUnlock(stateLock);
++        if (suppressed) {
++            __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
++            return;
++        }
+         if (!valid) return;
+ 
+         const uint32_t lux = sheng_als_mlux_to_lux(mlux);
+         const uint64_t ms = nowMs();
+         bool emit = false;
+         IOLockLock(stateLock);
++        if (stopping) {
++            IOLockUnlock(stateLock);
++            return;
++        }
++        if (!sheng_als_hid_should_dispatch(sleepingFlag())) {
++            IOLockUnlock(stateLock);
++            __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
++            return;
++        }
+         lastLux = lux;
+         hasSample = true;
+         emit = sheng_als_hid_filter_accept(&filter, lux, ms) != 0;
+@@ -94,16 +124,105 @@ class ShengAlsHidService : public IOHIDEventService {
+         native_als_hid_stats[5] = static_cast<int32_t>(lux);
+         if (!emit) return;
+ 
++        if (!sheng_als_hid_should_dispatch(sleepingFlag())) {
++            __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
++            return;
++        }
+         setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
+         IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
+             mach_absolute_time(), lux, 0u, 0u, 0u, 0u, 0u);
+         if (event) {
+-            dispatchEvent(event, 0u);
++            if (sheng_als_hid_should_dispatch(sleepingFlag())) {
++                dispatchEvent(event, 0u);
++                native_als_hid_stats[2] = native_als_hid_stats[2] + 1;
++            } else {
++                __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
++            }
+             event->release();
+-            native_als_hid_stats[2] = native_als_hid_stats[2] + 1;
+         }
+     }
+ 
++    static IOReturn armTimerAction(OSObject *owner, void *, void *, void *, void *) {
++        ShengAlsHidService *self = OSDynamicCast(ShengAlsHidService, owner);
++        if (!self || !self->stateLock) return kIOReturnSuccess;
++        IOTimerEventSource *timer = nullptr;
++        bool shouldArm = false;
++        IOLockLock(self->stateLock);
++        if (!self->stopping && self->dispatchTimer && self->pendingValid &&
++            sheng_als_hid_should_dispatch(sleepingFlag())) {
++            timer = self->dispatchTimer;
++            shouldArm = true;
++        }
++        IOLockUnlock(self->stateLock);
++        if (shouldArm && timer) timer->setTimeoutUS(1);
++        return kIOReturnSuccess;
++    }
++
++    static IOReturn quiesceAction(OSObject *owner, void *arg0, void *, void *, void *) {
++        ShengAlsHidService *self = OSDynamicCast(ShengAlsHidService, owner);
++        int *rcOut = static_cast<int *>(arg0);
++        if (!self || !self->stateLock) {
++            if (rcOut) *rcOut = 0;
++            return kIOReturnSuccess;
++        }
++        IOTimerEventSource *timer = nullptr;
++        bool hadPending = false;
++        bool active = false;
++        IOLockLock(self->stateLock);
++        active = !self->stopping;
++        hadPending = self->pendingValid;
++        self->pendingValid = false;
++        timer = self->dispatchTimer;
++        if (timer) timer->retain();
++        IOLockUnlock(self->stateLock);
++        if (timer) {
++            timer->cancelTimeout();
++            timer->release();
++        }
++        if (hadPending) {
++            __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
++        }
++        if (rcOut) *rcOut = active ? 1 : 0;
++        return kIOReturnSuccess;
++    }
++
++    static IOReturn stopAction(OSObject *owner, void *, void *, void *, void *) {
++        ShengAlsHidService *self = OSDynamicCast(ShengAlsHidService, owner);
++        if (!self) return kIOReturnSuccess;
++        IOTimerEventSource *timer = nullptr;
++        if (self->stateLock) {
++            IOLockLock(self->stateLock);
++            self->stopping = true;
++            self->pendingValid = false;
++            timer = self->dispatchTimer;
++            self->dispatchTimer = nullptr;
++            IOLockUnlock(self->stateLock);
++        } else {
++            timer = self->dispatchTimer;
++            self->dispatchTimer = nullptr;
++        }
++        if (timer) {
++            timer->cancelTimeout();
++            if (self->workLoop) self->workLoop->removeEventSource(timer);
++            timer->release();
++        }
++        return kIOReturnSuccess;
++    }
++
++    void unregisterGlobal() {
++        IOSimpleLock *lk = __atomic_load_n(&gAlsHidLock, __ATOMIC_ACQUIRE);
++        ShengAlsHidService *dropped = nullptr;
++        if (lk) {
++            IOSimpleLockLock(lk);
++            if (__atomic_load_n(&gAlsHidService, __ATOMIC_RELAXED) == this) {
++                __atomic_store_n(&gAlsHidService, nullptr, __ATOMIC_RELEASE);
++                dropped = this;
++            }
++            IOSimpleLockUnlock(lk);
++        }
++        if (dropped) dropped->release();
++    }
++
+ public:
+     IOWorkLoop *getWorkLoop() const override {
+         return workLoop;
+@@ -136,32 +255,45 @@ public:
+         setProperty("ALSSensorType", 0ULL, 32);
+         publishContainerID();
+ 
++        IOSimpleLock *lk = __atomic_load_n(&gAlsHidLock, __ATOMIC_ACQUIRE);
++        if (!lk) {
++            IOSimpleLock *fresh = IOSimpleLockAlloc();
++            if (!fresh) return false;
++            IOSimpleLock *expected = nullptr;
++            if (!__atomic_compare_exchange_n(&gAlsHidLock, &expected, fresh, false,
++                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++                IOSimpleLockFree(fresh);
++                lk = expected;
++            } else {
++                lk = fresh;
++            }
++        }
+         native_als_hid_stats[6] = static_cast<int32_t>(filter.report_interval_us);
++        ShengAlsHidService *prev = nullptr;
++        IOSimpleLockLock(lk);
++        prev = __atomic_load_n(&gAlsHidService, __ATOMIC_RELAXED);
++        this->retain();
+         __atomic_store_n(&gAlsHidService, this, __ATOMIC_RELEASE);
++        IOSimpleLockUnlock(lk);
++        if (prev) prev->release();
+         native_als_hid_stats[0] = 1;
+         return true;
+     }
+ 
+     void handleStop(IOService *provider) override {
+-        ShengAlsHidService *expected = this;
+-        (void)__atomic_compare_exchange_n(&gAlsHidService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
++        unregisterGlobal();
+         native_als_hid_stats[0] = 0;
+-        if (dispatchTimer) {
+-            dispatchTimer->cancelTimeout();
+-            if (workLoop) workLoop->removeEventSource(dispatchTimer);
+-            OSSafeReleaseNULL(dispatchTimer);
++        if (workLoop) {
++            workLoop->runAction(&ShengAlsHidService::stopAction, this);
++        } else {
++            stopAction(this, nullptr, nullptr, nullptr, nullptr);
+         }
+         IOHIDEventService::handleStop(provider);
+     }
+ 
+     void free() override {
+-        ShengAlsHidService *expected = this;
+-        (void)__atomic_compare_exchange_n(&gAlsHidService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+-        if (dispatchTimer) {
+-            dispatchTimer->cancelTimeout();
+-            if (workLoop) workLoop->removeEventSource(dispatchTimer);
+-            OSSafeReleaseNULL(dispatchTimer);
+-        }
++        unregisterGlobal();
++        stopAction(this, nullptr, nullptr, nullptr, nullptr);
+         OSSafeReleaseNULL(transportStr);
+         OSSafeReleaseNULL(manufacturerStr);
+         OSSafeReleaseNULL(productStr);
+@@ -226,18 +358,48 @@ public:
+     }
+ 
+     void onLuxSample(uint32_t mlux) {
+-        if (!stateLock || !dispatchTimer) return;
++        if (!stateLock || !workLoop) return;
+         IOLockLock(stateLock);
++        if (stopping || !dispatchTimer) {
++            IOLockUnlock(stateLock);
++            return;
++        }
++        if (!sheng_als_hid_should_dispatch(sleepingFlag())) {
++            const uint32_t drops = pendingValid ? 2u : 1u;
++            pendingValid = false;
++            IOLockUnlock(stateLock);
++            __atomic_fetch_add(&native_als_hid_sleep_suppressed, drops, __ATOMIC_RELAXED);
++            return;
++        }
+         pendingMlux = mlux;
+         pendingValid = true;
+         IOLockUnlock(stateLock);
+-        native_als_hid_stats[1] = native_als_hid_stats[1] + 1;
+-        dispatchTimer->setTimeoutUS(1);
++        __atomic_fetch_add(&native_als_hid_stats[1], 1, __ATOMIC_RELAXED);
++        // Serialize timer arming under workLoop gate so it cannot race handleStop()/removeEventSource()
++        // or re-arm dispatchTimer after quiesceAction() returns during WillSleep.
++        workLoop->runAction(&ShengAlsHidService::armTimerAction, this);
++    }
++
++    int quiesceForSleep() {
++        if (!workLoop || !stateLock) return 0;
++        int rc = 0;
++        workLoop->runAction(&ShengAlsHidService::quiesceAction, this, &rc);
++        return rc;
+     }
+ };
+ 
+ OSDefineMetaClassAndStructors(ShengAlsHidService, IOHIDEventService)
+ 
++static ShengAlsHidService *acquireAlsHidService() {
++    IOSimpleLock *lk = __atomic_load_n(&gAlsHidLock, __ATOMIC_ACQUIRE);
++    if (!lk) return nullptr;
++    IOSimpleLockLock(lk);
++    ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_RELAXED);
++    if (svc) svc->retain();
++    IOSimpleLockUnlock(lk);
++    return svc;
++}
++
+ extern "C" IOService *sheng_als_hid_allocate(void) {
+     return new ShengAlsHidService;
+ }
+@@ -247,6 +409,17 @@ extern "C" int sheng_als_hid_active(void) {
+ }
+ 
+ extern "C" void sheng_als_hid_report_lux(uint32_t mlux) {
+-    ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_ACQUIRE);
+-    if (svc) svc->onLuxSample(mlux);
++    ShengAlsHidService *svc = acquireAlsHidService();
++    if (svc) {
++        svc->onLuxSample(mlux);
++        svc->release();
++    }
++}
++
++extern "C" int sheng_als_hid_sleep_quiesce(void) {
++    ShengAlsHidService *svc = acquireAlsHidService();
++    if (!svc) return 0;
++    const int rc = svc->quiesceForSleep();
++    svc->release();
++    return rc;
+ }
+diff --git a/package/ShengBattery.cpp b/package/ShengBattery.cpp
+index 7cd1369..b43906a 100644
+--- a/package/ShengBattery.cpp
++++ b/package/ShengBattery.cpp
+@@ -37,6 +37,7 @@ extern "C" {
+ #include "ShengChargeAuth.h"
+ #include "ShengChargeThermal.h"
+ #include "ShengPowerPolicy.h"
++#include "ShengSleep.h"
+ #include "ThermalProbe.h"
+ #include "ThermalPolicy.h"
+ }
+@@ -44,7 +45,13 @@ extern "C" {
+ extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
+ extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+ extern "C" volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
++extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
++extern "C" volatile uint32_t sheng_system_sleep_gen __attribute__((weak_import));
+ extern "C" {volatile int32_t sheng_battery_ac_connected = -1;}
++static_assert(BmPowerSame == SHENG_SLEEP_PWR_SAME &&
++              BmPowerConnected == SHENG_SLEEP_PWR_CONNECTED &&
++              BmPowerDisconnected == SHENG_SLEEP_PWR_DISCONNECTED,
++              "ShengSleep.h power-change constants diverged from ShengBattmgr.h");
+ 
+ extern "C" void sheng_touch_charger_changed(int) __attribute__((weak_import));
+ extern "C" void qcom_dwc3_vbus(int) __attribute__((weak_import));
+@@ -172,17 +179,48 @@ class ShengBattery : public IOPMPowerSource {
+     uint32_t dpSwapSentGen = 0, dpSwapRetries = 0;
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+     int rootAcSent = -1;    // the AC state last sent to IOPMrootDomain, -1 until first known reading
++    int suppressedAttachDuringSleep = 0;
+     IONotifier *sleepNotifier = nullptr;
+-    volatile uint32_t wakePending = 0, sleepPending = 0;
++    volatile uint32_t wakePending = 0, sleepPending = 0, wakeLatched = 0, wakeLatchedGen = 0;
++
++    bool isSystemSleeping() {
++        if (__atomic_load_n(&wakePending, __ATOMIC_ACQUIRE) != 0u) return false;
++        if (systemSleeping || __atomic_load_n(&sleepPending, __ATOMIC_ACQUIRE) != 0u) return true;
++        const bool globalSleep = (&sheng_system_sleeping != nullptr) &&
++                                 __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
++        if (__atomic_load_n(&wakeLatched, __ATOMIC_ACQUIRE) != 0u) {
++            if (!globalSleep) {
++                __atomic_store_n(&wakeLatched, 0u, __ATOMIC_RELEASE);
++                return false;
++            }
++            if (&sheng_system_sleep_gen != nullptr) {
++                const uint32_t curGen = __atomic_load_n(&sheng_system_sleep_gen, __ATOMIC_ACQUIRE);
++                const uint32_t latchedGen = __atomic_load_n(&wakeLatchedGen, __ATOMIC_ACQUIRE);
++                if (curGen != 0u && curGen != latchedGen) {
++                    __atomic_store_n(&wakeLatched, 0u, __ATOMIC_RELEASE);
++                    return true;
++                }
++            }
++            return false;
++        }
++        return globalSleep;
++    }
+ 
+     static IOReturn sleepWake(void *target, void *, natural_t message, IOService *, void *, vm_size_t) {
+         ShengBattery *self = static_cast<ShengBattery *>(target);
+         if (!self || !self->inbox) return kIOReturnSuccess;
+         if (message == kIOMessageSystemWillSleep) {
++            __atomic_store_n(&self->wakeLatched, 0u, __ATOMIC_RELEASE);
++            __atomic_store_n(&self->wakePending, 0u, __ATOMIC_RELEASE);
+             __atomic_store_n(&self->sleepPending, 1u, __ATOMIC_RELEASE);
+             self->inbox->interruptOccurred(nullptr, nullptr, 0);
+-        } else if (message == kIOMessageSystemHasPoweredOn) {
++        } else if (message == kIOMessageSystemWillNotSleep || message == kIOMessageSystemHasPoweredOn) {
++            const uint32_t gen = (&sheng_system_sleep_gen != nullptr)
++                                 ? __atomic_load_n(&sheng_system_sleep_gen, __ATOMIC_ACQUIRE) : 0u;
++            __atomic_store_n(&self->wakeLatchedGen, gen, __ATOMIC_RELEASE);
++            __atomic_store_n(&self->wakeLatched, 1u, __ATOMIC_RELEASE);
+             __atomic_store_n(&self->wakePending, 1u, __ATOMIC_RELEASE);
++            __atomic_store_n(&self->sleepPending, 0u, __ATOMIC_RELEASE);
+             self->inbox->interruptOccurred(nullptr, nullptr, 0);
+         }
+         return kIOReturnSuccess;
+@@ -203,7 +241,54 @@ class ShengBattery : public IOPMPowerSource {
+             authTimer->cancelTimeout();
+             sheng_battmgr_refresh(&bm, 1);
+         }
+-        const int connected = ((status >> 19) & 1) && !usbDisconnected;
++        const int ucsiConnected = ((status >> 19) & 1) ? 1 : 0;
++        const int connected = ucsiConnected && !usbDisconnected;
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++        ShengBatterySnapshot snap;
++        sheng_battmgr_snapshot(&bm, &snap);
++        const int bmExternal = (snap.external_known && snap.external) ? 1 : 0;
++        const int wakeOnAc = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_AC) ? 1 : 0;
++        if (sheng_sleep_ucsi_confirm_deferred_attach(
++                &suppressedAttachDuringSleep, isSystemSleeping() ? 1 : 0,
++                bmExternal, connected ? 1 : 0)) {
++            const int usbVal = (((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0)
++                               ? bm.value[BmUsbOnline] : 1;
++            if (qcom_dwc3_vbus) qcom_dwc3_vbus(usbVal);
++            if (sheng_touch_charger_changed) sheng_touch_charger_changed(usbVal);
++            lastExternal = 1;
++            setExternalConnected(true);
++            setExternalChargeCapable(!snap.charge_inhibited);
++            const bool isCharging = snap.status_known ? (snap.charging != 0) : (snap.percent < 100);
++            setIsCharging(isCharging);
++            setAdapterInfo(snap.adapter_watts > 0 ? snap.adapter_watts : 1);
++            flag("AppleRawExternalConnected", true);
++            __atomic_store_n(&sheng_battery_ac_connected, 1, __ATOMIC_RELEASE);
++            if (sheng_power_policy_set_ac) {
++                sheng_power_policy_set_ac(1);
++            } else if (&sheng_pm_settings_mask) {
++                __atomic_fetch_or(&sheng_pm_settings_mask, (uint32_t)SHENG_PM_BIT_AC_CONNECTED, __ATOMIC_RELEASE);
++            }
++            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
++                if (sheng_battmgr_root_ac_sync(&rootAcSent, 1, 1, 1)) {
++                    constexpr UInt32 kAcNotify = kIOPMSetACAdaptorConnected;
++                    constexpr UInt32 kSetValue = kIOPMSetValue;
++                    root->receivePowerNotification(kAcNotify | kSetValue);
++                }
++                if (wakeOnAc) {
++                    root->requestUserActive(this, "sheng power connected (ucsi confirmed)");
++                }
++            }
++            if (chargeThermalEnabled) {
++                stepChargeThermal(true);
++                syncChargeLimit();
++                updateChargeThermalTimer(true);
++            }
++            sheng_battmgr_refresh(&bm, 1);
++            if (refresh) refresh->setTimeoutMS(refreshIntervalMs());
++            updateStatus();
++            IOLog("sheng battery: power connected confirmed by UCSI during sleep (wake_on_ac=%d)\n", wakeOnAc);
++        }
++#endif
+         const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
+         /* Accept either UCSI PD sink OR firmware RealType PD/DRP/PPS for MiPPS auth. */
+         const int real_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
+@@ -438,7 +523,10 @@ class ShengBattery : public IOPMPowerSource {
+               adc5Dev.apid, adc5Dev.owner, (unsigned)adc5Dev.perph_type);
+     }
+ 
+-    uint32_t refreshIntervalMs() const {
++    uint32_t refreshIntervalMs() {
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++        if (isSystemSleeping() || suppressedAttachDuringSleep != 0) return kRefreshMs;
++#endif
+         if (lastExternal != 1) return kRefreshMs;
+         const bool panelOff = (&native_legacy_panel_off &&
+                                __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+@@ -484,7 +572,12 @@ class ShengBattery : public IOPMPowerSource {
+ 
+     void updateChargeThermalTimer(bool externalConnected) {
+         if (!chargeThermalTimer) return;
+-        const bool shouldRun = wasUp && chargeThermalEnabled && externalConnected && !systemSleeping;
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++        const bool sleepingNow = isSystemSleeping();
++#else
++        const bool sleepingNow = systemSleeping;
++#endif
++        const bool shouldRun = wasUp && chargeThermalEnabled && externalConnected && !sleepingNow;
+         if (shouldRun) {
+             if (!chargeThermalArmed) {
+                 chargeThermalArmed = true;
+@@ -563,12 +656,22 @@ class ShengBattery : public IOPMPowerSource {
+         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
+         if (!self) return;
+         self->chargeThermalArmed = false;
+-        if (!self->wasUp || !self->chargeThermalEnabled || self->systemSleeping || self->lastExternal != 1)
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++        const bool sleeping = self->isSystemSleeping();
++#else
++        const bool sleeping = self->systemSleeping;
++#endif
++        if (!self->wasUp || !self->chargeThermalEnabled || sleeping || self->lastExternal != 1)
+             return;
+         self->stepChargeThermal(true);
+         self->syncChargeLimit();
+         self->pump();
+-        if (self->wasUp && !self->systemSleeping && self->lastExternal == 1) {
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++        const bool sleepingAfter = self->isSystemSleeping();
++#else
++        const bool sleepingAfter = self->systemSleeping;
++#endif
++        if (self->wasUp && !sleepingAfter && self->lastExternal == 1) {
+             self->chargeThermalArmed = true;
+             sender->setTimeoutMS(SHENG_CT_POLL_MS);
+         }
+@@ -665,7 +768,7 @@ class ShengBattery : public IOPMPowerSource {
+         if (symbol && str) setPSProperty(symbol, str);
+         OSSafeReleaseNULL(str); OSSafeReleaseNULL(symbol);
+     }
+-    void recordRaw() {
++    void recordRaw(bool sleepingNow, bool ucsiEmpty) {
+         static const int fields[8] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent, -1};
+         for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1u ? bm.value[fields[i]] : -999999;
+         native_battery_raw[7] = (int32_t)(bm.valid & 0xffffffffu);
+@@ -675,8 +778,17 @@ class ShengBattery : public IOPMPowerSource {
+                                         BmStatus, BmChargeType, BmThermalLevel, BmChargeCurrent, BmPowerMax};
+         static const int milli[13] = {0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0};
+         if ((bm.valid >> BmUsbOnline) & 1u) {
+-            if (qcom_dwc3_vbus) qcom_dwc3_vbus(bm.value[BmUsbOnline]);
+-            if (sheng_touch_charger_changed) sheng_touch_charger_changed(bm.value[BmUsbOnline]);
++            int usbOnline = bm.value[BmUsbOnline];
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++            // Suppress phantom empty-port VBUS notifications while asleep using the single publish() snapshot
++            // and the same unconfirmed-attach predicate as phantomSleepAttach so a real attached charger is never torn down.
++            if (usbOnline != 0 && (lastExternal <= 0 || suppressedAttachDuringSleep != 0) &&
++                sleepingNow && ucsiEmpty) usbOnline = 0;
++#else
++            (void)sleepingNow; (void)ucsiEmpty;
++#endif
++            if (qcom_dwc3_vbus) qcom_dwc3_vbus(usbOnline);
++            if (sheng_touch_charger_changed) sheng_touch_charger_changed(usbOnline);
+         }
+         for (unsigned i = 0; i < 13; ++i)
+             native_charger_stats[i] = (bm.valid >> charger[i]) & 1u ? (milli[i] ? bm.value[charger[i]] / 1000 : bm.value[charger[i]]) : -1;
+@@ -698,10 +810,41 @@ class ShengBattery : public IOPMPowerSource {
+         syncChargeLimit();
+         ShengBatterySnapshot s;
+         sheng_battmgr_snapshot(&bm, &s);
++        // Snapshot sleep and UCSI state once per publish() to eliminate intra-publish TOCTOU races.
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++        const bool sleepingNow = isSystemSleeping();
++#else
++        const bool sleepingNow = systemSleeping;
++#endif
++        const bool ucsiEmpty = ucsiExplicitlyDisconnected();
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++        // Gate ALL AC-connected side effects (including acDebounce, IOPMPowerSource, powerd,
++        // IOPMrootDomain, thermal timer, refresh acceleration, and lastExternal) BEFORE running
++        // sheng_battmgr_ac_debounce() so an empty-port phantom glitch never poisons acDebounce.effective.
++        const bool phantomSleepAttach = s.external_known && s.external &&
++                                        (lastExternal <= 0 || suppressedAttachDuringSleep != 0) &&
++                                        sleepingNow && ucsiEmpty;
++        bool firstSuppressedPhantom = false;
++        if (phantomSleepAttach) {
++            s.external = 0;
++            s.charging = 0;
++            s.fully_charged = 0;
++            s.adapter_family = 0;
++            firstSuppressedPhantom = (suppressedAttachDuringSleep == 0);
++            suppressedAttachDuringSleep = 1;
++        } else if (s.external_known) {
++            // Either glitch ended (rawExternal==0), UCSI confirmed/unavailable, or system woke:
++            // clear deferred marker so subsequent real edges are never falsely treated as glitches.
++            suppressedAttachDuringSleep = 0;
++        }
++#else
++        const bool phantomSleepAttach = false;
++        const bool firstSuppressedPhantom = false;
++#endif
+         int debouncedExternal = s.external;
+         const int debounceState = sheng_battmgr_ac_debounce(
+             &acDebounce, s.external_known, s.external,
+-            ucsiExplicitlyDisconnected() ? 1 : 0, chargeNowMs(), &debouncedExternal);
++            ucsiEmpty ? 1 : 0, chargeNowMs(), &debouncedExternal);
+         const bool acPendingDrop = debounceState == BmAcDebouncePending;
+         if (acPendingDrop) {
+             if (!acDebounceArmed && acDebounceTimer) {
+@@ -826,30 +969,37 @@ class ShengBattery : public IOPMPowerSource {
+         native_battery_stats[5] = s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 | bm.enabled << 4;
+         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1u ? bm.value[BmUsbType] : -1;
+         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
+-        recordRaw();
++        recordRaw(sleepingNow, ucsiEmpty);
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+         // Synchronize IOPMrootDomain::acAdaptorConnected on the very first known reading (even when booting on battery!)
+-        // and on every confirmed AC edge; otherwise XNU leaves acAdaptorConnected stuck true from boot.
+-        if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+-            if (sheng_battmgr_root_ac_sync(&rootAcSent, s.external_known, s.external, 1)) {
+-                constexpr UInt32 kAcNotify = kIOPMSetACAdaptorConnected;
+-                constexpr UInt32 kSetValue = kIOPMSetValue;
+-                root->receivePowerNotification(s.external ? (kAcNotify | kSetValue) : kAcNotify);
+-                IOLog("sheng battery: root domain AC state synced to %d\n", rootAcSent);
++        // and on every confirmed AC edge; defer empty-port phantom 0->1 notifications while sleeping until UCSI confirms.
++        if (!phantomSleepAttach) {
++            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
++                if (sheng_battmgr_root_ac_sync(&rootAcSent, s.external_known, s.external, 1)) {
++                    constexpr UInt32 kAcNotify = kIOPMSetACAdaptorConnected;
++                    constexpr UInt32 kSetValue = kIOPMSetValue;
++                    root->receivePowerNotification(s.external ? (kAcNotify | kSetValue) : kAcNotify);
++                    IOLog("sheng battery: root domain AC state synced to %d\n", rootAcSent);
++                }
+             }
+         }
+ #endif
+-        const int change = sheng_battmgr_power_change(&lastExternal, s.external_known, s.external);
++        const int change = phantomSleepAttach
++                           ? BmPowerSame
++                           : sheng_battmgr_power_change(&lastExternal, s.external_known, s.external);
+         if (chargeThermalEnabled && s.external_known) {
+-            const bool ext = s.external != 0;
+-            if (change == BmPowerConnected || change == BmPowerDisconnected || (ext && !chargeThermal.active)) {
++            const bool ext = (s.external != 0);
++            if (!phantomSleepAttach && (change == BmPowerConnected || change == BmPowerDisconnected || (ext && !chargeThermal.active))) {
+                 stepChargeThermal(ext);
+                 syncChargeLimit();
+             }
+             updateChargeThermalTimer(ext);
+-            if (change != BmPowerSame && refresh) refresh->setTimeoutMS(refreshIntervalMs());
++            if (!phantomSleepAttach && change != BmPowerSame && refresh) refresh->setTimeoutMS(refreshIntervalMs());
+         }
+         (void)change;
++        if (firstSuppressedPhantom) {
++            IOLog("sheng battery: power connected suppressed during sleep (ucsi_empty=1 deferred=1)\n");
++        }
+         if (!published && !s.charge_known) return;  // no charge reading yet: 0 % would read as an empty battery
+         if (!published) {
+             // The properties are in place before anyone finds the service.
+@@ -864,7 +1014,14 @@ class ShengBattery : public IOPMPowerSource {
+             const int wakeOnAc = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_AC) ? 1 : 0;
+             const int panelOff = (&native_legacy_panel_off &&
+                                   __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+-            if (sheng_battmgr_should_request_user_active(change, wakeOnAc, panelOff)) {
++            const int ucsiEmptyInt = ucsiEmpty ? 1 : 0;
++            const int sleepingInt = sleepingNow ? 1 : 0;
++            if (sheng_sleep_should_suppress_usb_wake(
++                    change, sleepingInt, ucsiEmptyInt, wakeOnAc, &suppressedAttachDuringSleep)) {
++                IOLog("sheng battery: power %s suppressed during sleep (ucsi_empty=%d wake_on_ac=%d deferred=%d)\n",
++                      change == BmPowerConnected ? "connected" : "disconnected",
++                      ucsiEmptyInt, wakeOnAc, suppressedAttachDuringSleep);
++            } else if (sheng_battmgr_should_request_user_active(change, wakeOnAc, panelOff)) {
+                 if (IOPMrootDomain *root = IOService::getPMRootDomain())
+                     root->requestUserActive(this, change == BmPowerConnected ? "sheng power connected" : "sheng power disconnected");
+                 IOLog("sheng battery: power %s, user activity requested\n", change == BmPowerConnected ? "connected" : "disconnected");
+@@ -873,7 +1030,7 @@ class ShengBattery : public IOPMPowerSource {
+             }
+         }
+ #endif
+-        updateStatus();
++        if (!phantomSleepAttach) updateStatus();
+     }
+     void counters() {
+         native_battery_stats[6] = (int32_t)bm.cycles_done;
+@@ -940,6 +1097,9 @@ class ShengBattery : public IOPMPowerSource {
+                 sheng_battmgr_init(&self->bm);
+                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
+                 self->cableKnown = self->usbDisconnected = false;
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++                self->suppressedAttachDuringSleep = 0;
++#endif
+                 self->bm.sdp_limit_ua = self->sdpLimit;
+                 self->wasUp = false;
+             }
+@@ -990,6 +1150,9 @@ class ShengBattery : public IOPMPowerSource {
+                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
+                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
+                 self->cableKnown = self->usbDisconnected = false;
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++                self->suppressedAttachDuringSleep = 0;
++#endif
+             }
+         }
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+@@ -999,6 +1162,7 @@ class ShengBattery : public IOPMPowerSource {
+         }
+         if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
+             self->systemSleeping = false;
++            self->suppressedAttachDuringSleep = 0;
+             self->lastCtMs = 0;
+             if (self->wasUp) {
+                 if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
+diff --git a/package/ShengSleep.cpp b/package/ShengSleep.cpp
+index aba6e00..dbc550b 100644
+--- a/package/ShengSleep.cpp
++++ b/package/ShengSleep.cpp
+@@ -54,6 +54,10 @@ extern "C" void sheng_backlight_reconcile_wake(uint32_t wake_gen) __attribute__(
+ extern "C" void sheng_keyboard_blank_changed(void) __attribute__((weak_import));                 // KeyboardProbe.cpp
+ extern "C" void sheng_dp_sleep_quiesce(void) __attribute__((weak_import));                // ShengDp.cpp
+ extern "C" void sheng_dp_sleep_wake(void) __attribute__((weak_import));                   // ShengDp.cpp
++extern "C" int sheng_video_sleep_quiesce(void) __attribute__((weak_import));              // VideoProbe.cpp
++extern "C" int sheng_als_hid_sleep_quiesce(void) __attribute__((weak_import));            // ShengAlsHidService.cpp
++extern "C" int qcom_dwc3_sleep_quiesce(void) __attribute__((weak_import));                // QcomDwc3.cpp
++extern "C" int qcom_dwc3_sleep_wake(void) __attribute__((weak_import));                   // QcomDwc3.cpp
+ // Forward-declare hidden weak defaults defined at bottom of this file (after sleepWake()) so
+ // source-order checks comparing sheng_dp_sleep_quiesce() against sheng_display_standby_sleep_quiesce()
+ // observe the sleep sequence order. Strong definitions override automatically at link time.
+@@ -72,6 +76,12 @@ extern "C" {
+ volatile int32_t sheng_sleep_stats[8];
+ // 1 between kIOMessageSystemWillSleep and kIOMessageSystemHasPoweredOn/WillNotSleep so board governor threads quiesce MMIO/RPMh/HFI.
+ volatile uint32_t sheng_system_sleeping;
++// Monotonic non-zero sleep generation paired with sheng_system_sleeping (published before sheng_system_sleeping=1).
++volatile uint32_t sheng_system_sleep_gen;
++// Bitmask (SHENG_SLEEP_Q_*) of subsystems quiesced on the most recent kIOMessageSystemWillSleep.
++volatile uint32_t sheng_sleep_quiesce_mask;
++// 1 from immediately before qcom_dwc3_sleep_quiesce() until USB wake restores shared APSS TCS 2 rails.
++volatile uint32_t sheng_usb_sleep_quiescing;
+ }
+ 
+ namespace {
+@@ -213,6 +223,9 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
+         const uint32_t sleepGen = nextSleepGen();
+         gSource = ShengWakeNone;
+         gLidClosedAtSleep = lidClosed();
++        const uint32_t prevUsbQuiescing = __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE);
++        __atomic_store_n(&sheng_sleep_quiesce_mask, 0u, __ATOMIC_RELEASE);
++        __atomic_store_n(&sheng_system_sleep_gen, sleepGen, __ATOMIC_RELEASE);
+         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+         const uint64_t freshState = sheng_sleep_state_pack(sleepGen, 0u);
+         __atomic_store_n(&gSleepGenState, freshState, __ATOMIC_RELEASE);
+@@ -228,24 +241,55 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
+                                                   __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+             }
+         }
+-        if (sheng_audio_sleep_quiesce) sheng_audio_sleep_quiesce();
+-        if (sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();
+-        if (sheng_gpu_sleep_quiesce) sheng_gpu_sleep_quiesce();
+-        if (sheng_cpufreq_sleep_quiesce) sheng_cpufreq_sleep_quiesce();
+-        if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
+-        if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
+-        if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
++        uint32_t qmask = 0u;
++        if (sheng_als_hid_sleep_quiesce && sheng_als_hid_sleep_quiesce() > 0) qmask |= SHENG_SLEEP_Q_ALS;
++        if (sheng_audio_sleep_quiesce) { sheng_audio_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_AUDIO; }
++        if (sheng_bt_sleep_quiesce) { sheng_bt_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_BT; }
++        if (sheng_gpu_sleep_quiesce) { sheng_gpu_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_GPU; }
++        if (sheng_cpufreq_sleep_quiesce) { sheng_cpufreq_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_CPUFREQ; }
++        if (sheng_video_sleep_quiesce && sheng_video_sleep_quiesce() > 0) qmask |= SHENG_SLEEP_Q_VIDEO;
++        if (sheng_wifi_awdl_sleep_quiesce) { sheng_wifi_awdl_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_AWDL; }
++        if (sheng_wifi_sleep_radio) { sheng_wifi_sleep_radio(1); qmask |= SHENG_SLEEP_Q_WIFI; }
++        if (sheng_dp_sleep_quiesce) { sheng_dp_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_DP; }
+         sheng_display_standby_sleep_quiesce_gen(sleepGen);
++        if (sheng_display_standby_sleep_quiesce) qmask |= SHENG_SLEEP_Q_DISPLAY;
++        // Release idle USB xo.lvl/SN2 APSS votes LAST, after all other APSS consumers have quiesced.
++        // Publish sheng_usb_sleep_quiescing BEFORE calling qcom_dwc3_sleep_quiesce() so concurrent
++        // TCS 2 consumers (VideoProbe) re-checking under AppsSmmuLock cannot race. If USB was
++        // already quiesced from an un-woken prior sleep (prevUsbQuiescing != 0), keep the guard active.
++        if (qcom_dwc3_sleep_quiesce) {
++            __atomic_store_n(&sheng_usb_sleep_quiescing, 1u, __ATOMIC_RELEASE);
++            const int usbRc = qcom_dwc3_sleep_quiesce();
++            if (usbRc > 0) {
++                qmask |= SHENG_SLEEP_Q_USB;
++            } else if (usbRc == 0 && prevUsbQuiescing != 0u) {
++                qmask |= SHENG_SLEEP_Q_USB;
++            } else {
++                if (prevUsbQuiescing == 0u) __atomic_store_n(&sheng_usb_sleep_quiescing, 0u, __ATOMIC_RELEASE);
++                if (usbRc < 0) IOLog("sheng sleep: usb quiesce failed (%d)\n", usbRc);
++            }
++        }
++        __atomic_store_n(&sheng_sleep_quiesce_mask, qmask, __ATOMIC_RELEASE);
+         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
+         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
+-        IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s\n", gLidClosedAtSleep ? "closed" : "open",
+-              (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO");
++        IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s, qmask 0x%x\n",
++              gLidClosedAtSleep ? "closed" : "open",
++              (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO", qmask);
+         break;
+     }
+     case kIOMessageSystemWillNotSleep: {
+         const uint64_t sleepState = __atomic_exchange_n(&gSleepGenState, 0ull, __ATOMIC_ACQ_REL);
+         const uint32_t active = sheng_sleep_state_active(sleepState);
+         const uint32_t intent = sheng_sleep_state_intent(sleepState);
++        // Restore APSS xo.lvl/SN2 votes FIRST before clearing sheng_system_sleeping or resuming consumers.
++        // Clear sheng_usb_sleep_quiescing only when USB wake succeeds (or no USB wake hook is linked).
++        int usbWakeRc = 0;
++        if (qcom_dwc3_sleep_wake) {
++            usbWakeRc = qcom_dwc3_sleep_wake();
++            if (usbWakeRc < 0) IOLog("sheng sleep: usb wake (will-not-sleep) failed (%d)\n", usbWakeRc);
++        }
++        if (usbWakeRc >= 0) __atomic_store_n(&sheng_usb_sleep_quiescing, 0u, __ATOMIC_RELEASE);
++        __atomic_store_n(&sheng_sleep_quiesce_mask, 0u, __ATOMIC_RELEASE);
+         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
+         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
+@@ -265,12 +309,26 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
+         break;
+     }
+     case kIOMessageSystemWillPowerOn:
++        // Restore APSS USB rails BEFORE IOKit dispatches setPowerState(ON) to USB controllers.
++        if (qcom_dwc3_sleep_wake) {
++            const int usbRc = qcom_dwc3_sleep_wake();
++            if (usbRc < 0) IOLog("sheng sleep: usb wake (will-power-on) failed (%d)\n", usbRc);
++            else __atomic_store_n(&sheng_usb_sleep_quiescing, 0u, __ATOMIC_RELEASE);
++        }
+         if (root && gSource != ShengWakeNone) root->claimSystemWakeEvent(root, kWakeEventSource, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
+         break;
+     case kIOMessageSystemHasPoweredOn: {
+         const uint64_t sleepState = __atomic_exchange_n(&gSleepGenState, 0ull, __ATOMIC_ACQ_REL);
+         const uint32_t active = sheng_sleep_state_active(sleepState);
+         const uint32_t intent = sheng_sleep_state_intent(sleepState);
++        // Idempotent fallback if WillPowerOn was skipped or failed earlier, strictly before clearing sheng_system_sleeping.
++        int usbWakeRc = 0;
++        if (qcom_dwc3_sleep_wake) {
++            usbWakeRc = qcom_dwc3_sleep_wake();
++            if (usbWakeRc < 0) IOLog("sheng sleep: usb wake (has-powered-on) failed (%d)\n", usbWakeRc);
++        }
++        if (usbWakeRc >= 0) __atomic_store_n(&sheng_usb_sleep_quiescing, 0u, __ATOMIC_RELEASE);
++        __atomic_store_n(&sheng_sleep_quiesce_mask, 0u, __ATOMIC_RELEASE);
+         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
+         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
+diff --git a/package/ShengSleep.h b/package/ShengSleep.h
+index bb6a17e..25d3e9f 100644
+--- a/package/ShengSleep.h
++++ b/package/ShengSleep.h
+@@ -156,6 +156,104 @@ static inline int sheng_sleep_should_request_user_active(
+     return 0;
+ }
+ 
++// Constants matching ShengBattmgr.h (verified by static_assert in ShengBattery.cpp).
++#define SHENG_SLEEP_PWR_SAME         0
++#define SHENG_SLEEP_PWR_CONNECTED    1
++#define SHENG_SLEEP_PWR_DISCONNECTED 2
++
++// Suppress spurious empty-port USB/UCSI power-change wake requests during system sleep
++// (clean-room SM8550 analog of empty Type-C DRP role toggling).
++// - Awake: never suppress; clear any deferred attach marker.
++// - Sleeping + BmPowerConnected (1) with empty UCSI port (ucsi_disconnected=1): suppress
++//   immediately and record *suppressed_attach_io = 1 so a subsequent UCSI attach confirmation
++//   (handling battmgr-before-UCSI lag) can still replay VBUS/AC/wake if a real cable attached.
++// - Sleeping + BmPowerDisconnected (2): suppress if closing a previously suppressed empty-port
++//   attach glitch (*suppressed_attach_io != 0) or if !wake_on_ac; preserve a genuine physical
++//   unplug wake when wake_on_ac=1 (where UCSI naturally reads disconnected).
++static inline int sheng_sleep_should_suppress_usb_wake(
++    int power_change,
++    int system_sleeping,
++    int ucsi_disconnected,
++    int wake_on_ac,
++    int *suppressed_attach_io)
++{
++    if (!system_sleeping) {
++        if (suppressed_attach_io) *suppressed_attach_io = 0;
++        return 0;
++    }
++    if (power_change == SHENG_SLEEP_PWR_CONNECTED) {
++        if (ucsi_disconnected) {
++            // Always record glitch/pending attach even if wake_on_ac==0 now, so a matching
++            // phantom DISCONNECTED edge is still suppressed if wake_on_ac flips mid-sleep.
++            if (suppressed_attach_io) *suppressed_attach_io = 1;
++            return 1;
++        }
++        if (suppressed_attach_io) *suppressed_attach_io = 0;
++        return !wake_on_ac ? 1 : 0;
++    }
++    if (power_change == SHENG_SLEEP_PWR_DISCONNECTED) {
++        const int was_glitch = (suppressed_attach_io && *suppressed_attach_io) ? 1 : 0;
++        if (suppressed_attach_io) *suppressed_attach_io = 0;
++        if (was_glitch || !wake_on_ac) return 1;
++        return 0;
++    }
++    return 0;
++}
++
++// Recover a genuine physical plug-in whose battmgr notification arrived ahead of UCSI:
++// returns 1 once when UCSI confirms bit 19 == 1 while still sleeping and battmgr sees external power.
++// Caller replays AC/VBUS/thermal state unconditionally on return 1, and gates requestUserActive on wake_on_ac.
++static inline int sheng_sleep_ucsi_confirm_deferred_attach(
++    int *suppressed_attach_io,
++    int system_sleeping,
++    int last_external,
++    int ucsi_connected)
++{
++    if (!suppressed_attach_io || !*suppressed_attach_io) return 0;
++    if (!system_sleeping || last_external != 1) {
++        *suppressed_attach_io = 0;
++        return 0;
++    }
++    if (!ucsi_connected) return 0;
++    *suppressed_attach_io = 0;
++    return 1;
++}
++
++static inline int sheng_sleep_ucsi_confirm_deferred_wake(
++    int *suppressed_attach_io,
++    int system_sleeping,
++    int last_external,
++    int ucsi_connected,
++    int wake_on_ac)
++{
++    return sheng_sleep_ucsi_confirm_deferred_attach(
++               suppressed_attach_io, system_sleeping, last_external, ucsi_connected) &&
++           wake_on_ac ? 1 : 0;
++}
++
++// SM8550 VideoProbe MM1 BCM TCS command encoding (mainline Linux bcm-voter.c / tcs.h):
++// Active enable: commit=1 (bit 30), valid=1 (bit 29), enable_mask=1 -> 0x60000001u.
++// Sleep zero-vote: commit=1 (bit 30), valid=0 (bit 29 MUST be 0), vote=0 -> 0x40000000u.
++static inline uint32_t sheng_video_mm1_bcm_cmd(int enable)
++{
++    return enable ? ((1u << 30) | (1u << 29) | 1u) : (1u << 30);
++}
++
++// Quiesce bitmask recorded into sheng_sleep_quiesce_mask on kIOMessageSystemWillSleep.
++// SHENG_SLEEP_Q_VIDEO, SHENG_SLEEP_Q_ALS, and SHENG_SLEEP_Q_USB reflect confirmed quiesce
++// return > 0; legacy void board hooks (AUDIO..DISPLAY) record that the hook was invoked.
++#define SHENG_SLEEP_Q_AUDIO   (1u << 0)
++#define SHENG_SLEEP_Q_BT      (1u << 1)
++#define SHENG_SLEEP_Q_GPU     (1u << 2)
++#define SHENG_SLEEP_Q_CPUFREQ (1u << 3)
++#define SHENG_SLEEP_Q_AWDL    (1u << 4)
++#define SHENG_SLEEP_Q_WIFI    (1u << 5)
++#define SHENG_SLEEP_Q_DP      (1u << 6)
++#define SHENG_SLEEP_Q_DISPLAY (1u << 7)
++#define SHENG_SLEEP_Q_VIDEO   (1u << 8)
++#define SHENG_SLEEP_Q_ALS     (1u << 9)
++#define SHENG_SLEEP_Q_USB     (1u << 10)
++
+ // Decide whether prepare() must keep the lid armed level-high and preserve pending lid status.
+ static inline int sheng_sleep_pending_open_wake(
+     uint32_t active_sleep_gen,
+diff --git a/package/VideoProbe.cpp b/package/VideoProbe.cpp
+index 80c78fe..e7af3f8 100644
+--- a/package/VideoProbe.cpp
++++ b/package/VideoProbe.cpp
+@@ -4,8 +4,9 @@
+  * as a threaded interrupt, the deferred work (autosuspend and the system error recovery), the clocks and power domains through
+  * Sm8550VideoCc, the RPMh votes, and the firmware through the peripheral authentication service (PAS 9) from the Data addon.
+  *
+- * RPMh: on the first power-on MMCX and MXC are voted to nominal and the MM1 bus clock enabled; the votes are never lowered (one
+- * fixed operating point, MVS0 at 1332 MHz, the core at 444 MHz). Nothing else is voted. */
++ * RPMh: on the first power-on MMCX and MXC are voted to nominal (and never lowered, shared display/VPU safety) and the MM1 bus clock
++ * is enabled (0x60000001u); during system sleep when VPU is powered off, MM1 is dropped to zero-vote (0x40000000u, commit=1, valid=0)
++ * and re-voted on the next power-on (one fixed operating point, MVS0 at 1332 MHz, the core at 444 MHz). */
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+@@ -20,6 +21,7 @@ extern "C" {
+ #include "QcomRpmh.h"
+ #include "QcomScm.h"
+ #include "ShengScm.h"
++#include "ShengSleep.h"
+ #include "Sm8550AppsSmmu.h"
+ #include "Sm8550VideoCc.h"
+ #include "ArmSmmu4KLive.h"
+@@ -30,10 +32,13 @@ void sheng_fw_close(void *handle);
+ int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+ int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
+ extern volatile int native_gpu_addon_stage;
++extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
++extern volatile uint32_t sheng_usb_sleep_quiescing __attribute__((weak_import));
+ /* [0] stage (negative: the step that failed), [1] its error, [2] bank | asid << 8 | output bits << 24, [3] interrupts, [4] thread
+  * passes, [5] core state, [6] last system error, [7] recoveries, [8] suspends, [9] resumes, [10] firmware load result, [11] videocc
+  * failed step | value << 8, [12] SCM x0 of the last failed call, [13] its x1, [14] RPMh resources found (bit 0 mmcx, 1 mxc, 2 MM1),
+- * [15] the last table status, [16] bytes mapped / 4 KiB, [17] live buffers. native_video_text: the firmware's image version. */
++ * [15] the last table status, [16] bytes mapped / 4 KiB, [17] live buffers, [18] sleep quiesce state (bit 0 MM1 active, bit 1 sleep
++ * quiesced, bits 8..23 quiesce count, bits 24..31 MM1 RPMh error count). native_video_text: the firmware's image version. */
+ volatile int32_t native_video_stats[24];
+ char native_video_text[128];
+ /* The last buffer the VPU could not be given: [0] how many, [1] its bytes / 4 KiB, [2] the step (1 the memory, 2 wiring it, 3 its
+@@ -154,7 +159,9 @@ struct Video {
+     struct qcom_iris_mmu mmu;
+     TablePages tables;
+     QcomIrisBuffer uc;
+-    bool voted, ready, initSignalled;
++    bool voted, mm1Active, mm1DisableConfirmed, ready, initSignalled, initializing;
++    uint32_t mm1Addr;
++    QcomRscLayout rscLayout;
+     IOSimpleLock *irqLock;
+     unsigned irqDepth;
+     volatile uint32_t irqPending;
+@@ -218,43 +225,154 @@ ScmResult scm(uint32_t svc, uint32_t command, unsigned count, uint64_t a, uint64
+ bool scmOk(const ScmResult &r) {return r.x0 == 0 && r.x1 == 0;}
+ constexpr uint32_t kSvcBoot = 0x01, kBootSetRemoteState = 0x0a, kSvcMp = 0x0c, kMpVideoVar = 0x08;
+ 
+-// ---- RPMh: MMCX and MXC at nominal, MM1 enabled; raised once, never lowered ----
++// ---- RPMh: MMCX and MXC raised once and never lowered (shared display/VPU safety on SM8550);
++// MM1 bus clock is enabled on active power-on (0x60000001u) and dropped to zero-vote (0x40000000u,
++// commit=1, valid=0) during system sleep when VPU is autosuspended, then re-voted on next power-on. ----
++bool tcsCompleteLocked(unsigned cmdCount)
++{
++    const uint32_t tcsBit = 1u << kOwnedTcs;
++    if (rd(v.rsc, kRscTcs + v.rscLayout.irq_status) & tcsBit) return true;
++    const uint32_t base = v.rscLayout.tcs_stride * kOwnedTcs;
++    if (!(rd(v.rsc, kRscTcs + base + v.rscLayout.status) & 1u)) return false;
++    const uint32_t cmdStatusOff = v.rscLayout.cmd_data + 4u;
++    for (unsigned c = 0; c < cmdCount; ++c) {
++        const uint32_t cmdBase = base + v.rscLayout.cmd_stride * c;
++        if (!(rd(v.rsc, kRscTcs + cmdBase + cmdStatusOff) & (1u << 16))) return false;
++    }
++    return cmdCount > 0u;
++}
++
++enum RpmhSendRc { kRpmhPreFail = 0, kRpmhOk = 1, kRpmhTimeout = 2 };
++
++RpmhSendRc sendOneRpmhLocked(uint32_t address, uint32_t value)
++{
++    if (!v.rsc.va) return kRpmhPreFail;
++    const uint32_t base = v.rscLayout.tcs_stride * kOwnedTcs;
++    bool idle = false;
++    for (unsigned t = 0; t < 50u; ++t) {
++        if (rd(v.rsc, kRscTcs + base + v.rscLayout.status) & 1u) { idle = true; break; }
++        IODelay(100);
++    }
++    if (!idle) return kRpmhPreFail;
++    QcomRpmhWrite writes[16];
++    const unsigned n = qcom_rpmh_active_request(&v.rscLayout, kOwnedTcs, &address, &value, 1, writes, 16);
++    if (!n || n > 16u) return kRpmhPreFail;
++    for (unsigned i = 0; i < n; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
++    barrier();
++    IODelay(10);
++    bool done = false;
++    for (unsigned t = 0; t < 20u; ++t) {
++        if (tcsCompleteLocked(1u)) { done = true; break; }
++        IODelay(50);
++    }
++    for (unsigned t = 0; !done && t < 20u; ++t) {
++        if (tcsCompleteLocked(1u)) { done = true; break; }
++        IOSleep(1);
++    }
++    if (done || (rd(v.rsc, kRscTcs + base + v.rscLayout.status) & 1u)) {
++        const unsigned m = qcom_rpmh_finish(&v.rscLayout, kOwnedTcs, writes, 16);
++        if (m && m <= 16u) {
++            for (unsigned i = 0; i < m; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
++            barrier();
++        }
++    }
++    return done ? kRpmhOk : kRpmhTimeout;
++}
++
++bool setMm1Vote(bool enable)
++{
++    if (!v.rsc.va || !v.mm1Addr) return false;
++    if (enable && v.mm1Active) return true;
++    if (!enable && !v.mm1Active && v.mm1DisableConfirmed) return true;
++    AppsSmmuLock guard;
++    if (!guard.ready()) return false;
++    // Re-check USB sleep quiesce state strictly inside AppsSmmuLock on BOTH enable and disable
++    // paths so VideoProbe never touches shared APSS TCS 2 while USB rails are sleep-quiesced.
++    if (&sheng_usb_sleep_quiescing != nullptr &&
++        __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) != 0u) {
++        return false;
++    }
++    const uint32_t val = sheng_video_mm1_bcm_cmd(enable ? 1 : 0);
++    const RpmhSendRc rc = sendOneRpmhLocked(v.mm1Addr, val);
++    if (rc != kRpmhOk) {
++        const uint32_t cur = (uint32_t)native_video_stats[18];
++        const uint32_t errs = ((cur >> 24) + 1u) & 0xffu;
++        uint32_t next = (cur & 0x00ffffffu) | (errs << 24);
++        // On any post-trigger timeout (enable OR disable), hardware MM1 state is indeterminate:
++        // mark mm1Active=false (so next powerOnController() re-votes MM1 active) AND
++        // mm1DisableConfirmed=false (clearing bits 0..1 so next sleep retries zero-vote).
++        if (rc == kRpmhTimeout) {
++            v.mm1Active = false;
++            v.mm1DisableConfirmed = false;
++            next &= ~3u;
++        }
++        native_video_stats[18] = (int32_t)next;
++        IOLog("sheng video: mm1 %s vote failed (rc=%d)\n", enable ? "active" : "sleep", (int)rc);
++        return false;
++    }
++    v.mm1Active = enable;
++    v.mm1DisableConfirmed = !enable;
++    const uint32_t cur = (uint32_t)native_video_stats[18];
++    if (enable) {
++        native_video_stats[18] = (int32_t)((cur | 1u) & ~2u);
++    } else {
++        const uint32_t cnt = (((cur >> 8) & 0xffffu) + 1u) & 0xffffu;
++        native_video_stats[18] = (int32_t)((cur & 0xff000000u) | (cnt << 8) | 2u);
++    }
++    return true;
++}
++
+ bool vote()
+ {
+-    if (v.voted) return true;
++    if (v.voted) return v.mm1Active ? true : setMm1Vote(true);
+     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+     Window dbw = {};
+     bool ok = db && mapWindow(dbw, kCmdDb, kCmdDbSize) && (v.rsc.va || mapWindow(v.rsc, kRsc, 0x10000));
+     if (ok) {
+         for (uint32_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = rd(dbw, i); memcpy(db + i, &w, 4);}
+-        const QcomRscLayout layout = qcom_rsc_layout(rd(v.rsc, 0));
++        v.rscLayout = qcom_rsc_layout(rd(v.rsc, 0));
+         QcomRpmhResource mmcx, mxc, mm1;
+         uint32_t mmcxLevel = 0, mxcLevel = 0;
+         if (!qcom_cmd_db_find(db, kCmdDbSize, "mmcx.lvl", &mmcx) && !qcom_rpmh_level_index(&mmcx, kLevelNominal, &mmcxLevel))
+             native_video_stats[14] |= 1;
+         if (!qcom_cmd_db_find(db, kCmdDbSize, "mxc.lvl", &mxc) && !qcom_rpmh_level_index(&mxc, kLevelNominal, &mxcLevel))
+             native_video_stats[14] |= 2;
+-        if (!qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1)) native_video_stats[14] |= 4;
++        if (!qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1)) {
++            v.mm1Addr = mm1.address;
++            native_video_stats[14] |= 4;
++        }
+         ok = native_video_stats[14] == 7;
+         AppsSmmuLock guard;
+-        auto send = [&](uint32_t address, uint32_t value) {
+-            QcomRpmhWrite writes[16];
+-            const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);
+-            for (unsigned i = 0; i < n; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
+-            IOSleep(2);
+-            const unsigned m = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 16);
+-            for (unsigned i = 0; i < m; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
+-        };
++        if (!guard.ready()) ok = false;
++        if (ok && &sheng_usb_sleep_quiescing != nullptr &&
++            __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) != 0u) {
++            ok = false;
++        }
+         if (ok) {
+-            send(mxc.address, mxcLevel);
+-            send(mmcx.address, mmcxLevel);
+-            // bcm_mm1 has an enable mask: BCM_TCS_CMD(commit, valid, vote_x 0, vote_y enable_mask 1)
+-            send(mm1.address, 1u << 30 | 1u << 29 | 1u);
++            const bool railsOk = (sendOneRpmhLocked(mxc.address, mxcLevel) == kRpmhOk) &&
++                                 (sendOneRpmhLocked(mmcx.address, mmcxLevel) == kRpmhOk);
++            if (railsOk) {
++                v.voted = true;
++                const RpmhSendRc mm1Rc = sendOneRpmhLocked(mm1.address, sheng_video_mm1_bcm_cmd(1));
++                ok = (mm1Rc == kRpmhOk);
++                if (ok) {
++                    v.mm1Active = true;
++                    v.mm1DisableConfirmed = false;
++                    native_video_stats[18] = (int32_t)(((uint32_t)native_video_stats[18] | 1u) & ~2u);
++                } else {
++                    v.mm1Active = false;
++                    v.mm1DisableConfirmed = false;
++                    const uint32_t cur = (uint32_t)native_video_stats[18];
++                    const uint32_t errs = ((cur >> 24) + 1u) & 0xffu;
++                    native_video_stats[18] = (int32_t)(((cur & 0x00ffffffu) & ~3u) | (errs << 24));
++                }
++            } else {
++                ok = false;
++            }
+         }
+     }
+     unmap(dbw);
+     if (db) IOFreeData(db, kCmdDbSize);
+-    v.voted = ok;
+     return ok;
+ }
+ 
+@@ -382,7 +500,9 @@ bool waitInit(void *, unsigned ms)
+ {
+     uint64_t deadline;
+     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
++    v.initializing = true;
+     while (!v.initSignalled && mach_absolute_time() < deadline) IOLockSleepDeadline(v.lock, &v.initSignalled, deadline, THREAD_UNINT);
++    v.initializing = false;
+     const bool signalled = v.initSignalled;
+     v.initSignalled = false;
+     return signalled;
+@@ -459,6 +579,18 @@ void workThread(void *, wait_result_t)
+             qcom_iris_core_autosuspend(&v.core);
+             if (!was && v.core.suspended) native_video_stats[8] = native_video_stats[8] + 1;
+         }
++        // If delayed autosuspend finishes (or an earlier pre-trigger MM1 drop retried) while
++        // system sleep is active and before USB has begun quiescing shared APSS RSC TCS 2,
++        // drop MM1 as well (re-checked atomically under AppsSmmuLock inside setMm1Vote).
++        if (!v.initializing && v.voted && !v.core.powered &&
++            (v.core.suspended || v.core.state == QcomIrisCoreDeinit) &&
++            !v.mm1DisableConfirmed &&
++            (&sheng_system_sleeping != nullptr &&
++             __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) &&
++            (&sheng_usb_sleep_quiescing == nullptr ||
++             __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 0u)) {
++            (void)setMm1Vote(false);
++        }
+         note();
+         uint64_t next = UINT64_MAX;
+         if (v.recoveryAt && v.recoveryAt < next) next = v.recoveryAt;
+@@ -674,6 +806,38 @@ bool start()
+ }
+ }  // namespace
+ 
++extern "C" int sheng_video_sleep_quiesce(void)
++{
++    if (!QcomIrisDeviceReady() || !v.lock) return 0;
++    int quiesced = 0;
++    IOLockLock(v.lock);
++    if (v.initializing) {
++        note();
++        IOLockUnlock(v.lock);
++        return 0;
++    }
++    v.suspendAt = 0;
++    // If VPU is already idle (usage == 0) inside the QCOM_IRIS_AUTOSUSPEND_MS hysteresis window,
++    // expire last_busy_ms so qcom_iris_core_autosuspend() suspends immediately instead of
++    // leaving VPU + MM1 powered during sleep.
++    if (v.core.usage == 0u && v.core.powered && !v.core.suspended) {
++        v.core.last_busy_ms = 0u;
++    }
++    const bool was = v.core.suspended;
++    qcom_iris_core_autosuspend(&v.core);
++    if (!was && v.core.suspended) native_video_stats[8] = native_video_stats[8] + 1;
++    // Guard against QcomIrisCoreError where suspended=true while powered=true: only drop MM1
++    // once VPU hardware is confirmed powered off (suspended or deinit after failed boot).
++    if (v.voted && !v.core.powered && (v.core.suspended || v.core.state == QcomIrisCoreDeinit)) {
++        if (v.mm1DisableConfirmed || setMm1Vote(false)) {
++            quiesced = 1;
++        }
++    }
++    note();
++    IOLockUnlock(v.lock);
++    return quiesced;
++}
++
+ extern "C" void qcom_iris_video_publish(void) __attribute__((weak_import));
+ extern "C" void sheng_video_probe(void)
+ {
+diff --git a/package/tests/qsh_als_host.c b/package/tests/qsh_als_host.c
+index 5e5c871..990a16c 100644
+--- a/package/tests/qsh_als_host.c
++++ b/package/tests/qsh_als_host.c
+@@ -528,6 +528,11 @@ static void test_als_hid_core(void)
+     CHECK(sheng_als_hid_filter_accept(&f, 101u, 149u) == 0);
+     CHECK(sheng_als_hid_filter_accept(&f, 101u, 150u) == 1);
+ 
++    /* System sleep gating prevents ALS IOHIDEvent dispatch from aborting macOS sleep */
++    CHECK(sheng_als_hid_should_dispatch(0u) == 1);
++    CHECK(sheng_als_hid_should_dispatch(1u) == 0);
++    CHECK(sheng_als_hid_should_dispatch(2u) == 0);
++
+     /* Built-in display container UUID matches NativeLegacyDisplay/NativeHidInput FNV-1a v5 format */
+     char u0[37], u1[37];
+     sheng_als_format_container_uuid(0x0123456789abcdefull, u0);
+diff --git a/package/tests/sheng_sleep_host.c b/package/tests/sheng_sleep_host.c
+index 3723513..1b2a40e 100644
+--- a/package/tests/sheng_sleep_host.c
++++ b/package/tests/sheng_sleep_host.c
+@@ -201,6 +201,72 @@ static void sleep_gen_and_lid_intent(void)
+     CHECK(sheng_sleep_state_active(smax) == 0xffffffffu && sheng_sleep_state_intent(smax) == 0xffffffffu);
+ }
+ 
++static void empty_usb_phantom_wake_and_mm1_encoding(void)
++{
++    int deferred = 1;
++    // Awake: never suppress normal cable connect/disconnect user activity; clears deferred marker.
++    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_CONNECTED, 0, 1, 1, &deferred) == 0);
++    CHECK(deferred == 0);
++    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_DISCONNECTED, 0, 1, 0, &deferred) == 0);
++    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_SAME, 1, 1, 1, NULL) == 0);
++
++    // Sleeping + empty-port phantom glitch (0->1 while UCSI empty, then glitch ends 1->0):
++    // BOTH edges are suppressed even when WakeOnAC=1.
++    deferred = 0;
++    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_CONNECTED, 1, 1, 1, &deferred) == 1);
++    CHECK(deferred == 1);
++    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_DISCONNECTED, 1, 1, 1, &deferred) == 1);
++    CHECK(deferred == 0);
++
++    // Sleeping + genuine physical unplug of previously attached charger (deferred==0, UCSI naturally empty):
++    // WakeOnAC=1 MUST NOT be falsely suppressed; WakeOnAC=0 IS suppressed.
++    deferred = 0;
++    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_DISCONNECTED, 1, 1, 1, &deferred) == 0);
++    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_DISCONNECTED, 1, 1, 0, &deferred) == 1);
++
++    // Sleeping + genuine physical plug-in where battmgr arrives ahead of UCSI (lag recovery):
++    // Initial empty-UCSI edge is suppressed and marks deferred=1; UCSI bit 19 == 1 recovers wake once.
++    deferred = 0;
++    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_CONNECTED, 1, 1, 1, &deferred) == 1);
++    CHECK(deferred == 1);
++    CHECK(sheng_sleep_ucsi_confirm_deferred_wake(&deferred, 1, 1, 0, 1) == 0 && deferred == 1);
++    CHECK(sheng_sleep_ucsi_confirm_deferred_wake(&deferred, 1, 1, 1, 1) == 1 && deferred == 0);
++    CHECK(sheng_sleep_ucsi_confirm_deferred_wake(&deferred, 1, 1, 1, 1) == 0);
++
++    // Deferred wake cleared on system wake or loss of external power; respects WakeOnAC=0.
++    // Deferred attach confirmation still fires when WakeOnAC=0 so AC/VBUS/thermal replay runs without waking.
++    deferred = 1;
++    CHECK(sheng_sleep_ucsi_confirm_deferred_wake(&deferred, 0, 1, 1, 1) == 0 && deferred == 0);
++    deferred = 1;
++    CHECK(sheng_sleep_ucsi_confirm_deferred_wake(&deferred, 1, 0, 1, 1) == 0 && deferred == 0);
++    deferred = 1;
++    CHECK(sheng_sleep_ucsi_confirm_deferred_wake(&deferred, 1, 1, 1, 0) == 0 && deferred == 0);
++    deferred = 1;
++    CHECK(sheng_sleep_ucsi_confirm_deferred_attach(&deferred, 1, 1, 0) == 0 && deferred == 1);
++    CHECK(sheng_sleep_ucsi_confirm_deferred_attach(&deferred, 1, 1, 1) == 1 && deferred == 0);
++    CHECK(sheng_sleep_ucsi_confirm_deferred_attach(&deferred, 1, 1, 1) == 0);
++
++    // Sleeping + confirmed cable attach (ucsi_disconnected=0): allows WakeOnAC=1, suppresses WakeOnAC=0.
++    deferred = 0;
++    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_CONNECTED, 1, 0, 1, &deferred) == 0 && deferred == 0);
++    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_CONNECTED, 1, 0, 0, &deferred) == 1 && deferred == 0);
++    // Empty-port phantom attach while WakeOnAC=0 still marks deferred=1 so a subsequent phantom
++    // disconnect stays suppressed even if WakeOnAC flips to 1 mid-sleep!
++    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_CONNECTED, 1, 1, 0, &deferred) == 1 && deferred == 1);
++    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_DISCONNECTED, 1, 1, 1, &deferred) == 1 && deferred == 0);
++
++    // VideoProbe MM1 BCM encoding: zero-vote MUST have commit=1, valid=0 (0x40000000u, NOT 0x60000000u!).
++    CHECK(sheng_video_mm1_bcm_cmd(0) == 0x40000000u);
++    CHECK((sheng_video_mm1_bcm_cmd(0) & (1u << 29)) == 0u);
++    CHECK(sheng_video_mm1_bcm_cmd(1) == 0x60000001u);
++    // Quiesce bitmask bits are pairwise disjoint across AUDIO..USB.
++    const uint32_t all = SHENG_SLEEP_Q_AUDIO | SHENG_SLEEP_Q_BT | SHENG_SLEEP_Q_GPU |
++                         SHENG_SLEEP_Q_CPUFREQ | SHENG_SLEEP_Q_AWDL | SHENG_SLEEP_Q_WIFI |
++                         SHENG_SLEEP_Q_DP | SHENG_SLEEP_Q_DISPLAY | SHENG_SLEEP_Q_VIDEO |
++                         SHENG_SLEEP_Q_ALS | SHENG_SLEEP_Q_USB;
++    CHECK(all == ((1u << 11) - 1u));
++}
++
+ int main(void)
+ {
+     tlmm_keep_only_lid();
+@@ -221,6 +287,7 @@ int main(void)
+     woke_by_names();
+     lid_status_cleared_open_or_closed();
+     sleep_gen_and_lid_intent();
++    empty_usb_phantom_wake_and_mm1_encoding();
+     printf("%u checks\n", checks);
+     return 0;
+ }
+diff --git a/scripts/check-sheng-sleep-host.py b/scripts/check-sheng-sleep-host.py
+index 0003c06..793ed72 100644
+--- a/scripts/check-sheng-sleep-host.py
++++ b/scripts/check-sheng-sleep-host.py
+@@ -139,7 +139,15 @@ static unsigned gPowerKeyPressed = 0;
+ static unsigned gKbReconcileCalls = 0;
+ static unsigned gBacklightReconcileCalls = 0;
+ static uint32_t gBacklightLastGen = 0;
+-static uint32_t gFakeWakeGen = 0;
++static int gAlsQuiesceRc = 1;
++static int gVideoQuiesceRc = 1;
++static int gUsbQuiesceRc = 1;
++static int gUsbWakeRc = 1;
++static uint32_t gSleepingAtUsbWake = 0;
++static uint32_t gMaskAtVideoQuiesce = 0xffffffffu;
++static uint32_t gUsbQuiescingAtVideoQuiesce = 0xffffffffu;
++static uint32_t gUsbQuiescingDuringUsbQuiesce = 0u;
++static uint32_t gGenAtAlsQuiesce = 0u;
+ 
+ extern "C" {
+ volatile uint32_t sheng_pm_settings_mask = SHENG_PM_SETTINGS_DEFAULT;
+@@ -150,15 +158,36 @@ int armcpu_sleep_register(const struct armcpu_sleep_board *) { return 0; }
+ int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) { return 0; }
+ int armcpu_sleep_psci_control(int, uint32_t) { return 0; }
+ int sheng_buttons_sleep_check(void) { return gPowerKeyPressed ? 1 : 0; }
+-void sheng_audio_sleep_quiesce(void) {}
+-void sheng_bt_sleep_quiesce(void) {}
+-void sheng_gpu_sleep_quiesce(void) {}
+-void sheng_cpufreq_sleep_quiesce(void) {}
+-void sheng_wifi_awdl_sleep_quiesce(void) {}
+-void sheng_wifi_sleep_radio(int) {}
++int sheng_als_hid_sleep_quiesce(void) {
++    gGenAtAlsQuiesce = __atomic_load_n(&sheng_system_sleep_gen, __ATOMIC_ACQUIRE);
++    gOrder.push_back("als_quiesce");
++    return gAlsQuiesceRc;
++}
++void sheng_audio_sleep_quiesce(void) { gOrder.push_back("audio_quiesce"); }
++void sheng_bt_sleep_quiesce(void) { gOrder.push_back("bt_quiesce"); }
++void sheng_gpu_sleep_quiesce(void) { gOrder.push_back("gpu_quiesce"); }
++void sheng_cpufreq_sleep_quiesce(void) { gOrder.push_back("cpufreq_quiesce"); }
++int sheng_video_sleep_quiesce(void) {
++    gMaskAtVideoQuiesce = __atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE);
++    gUsbQuiescingAtVideoQuiesce = __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE);
++    gOrder.push_back("video_quiesce");
++    return gVideoQuiesceRc;
++}
++void sheng_wifi_awdl_sleep_quiesce(void) { gOrder.push_back("awdl_quiesce"); }
++void sheng_wifi_sleep_radio(int sleeping) { gOrder.push_back(sleeping ? "wifi_quiesce" : "wifi_wake"); }
+ void sheng_dp_sleep_quiesce(void) { gOrder.push_back("dp_quiesce"); }
+ void sheng_dp_sleep_wake(void) { gOrder.push_back("dp_wake"); }
+ void sheng_display_standby_sleep_quiesce(void) { gOrder.push_back("standby_quiesce"); }
++int qcom_dwc3_sleep_quiesce(void) {
++    gUsbQuiescingDuringUsbQuiesce = __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE);
++    gOrder.push_back("usb_quiesce");
++    return gUsbQuiesceRc;
++}
++int qcom_dwc3_sleep_wake(void) {
++    gSleepingAtUsbWake = __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE);
++    gOrder.push_back("usb_wake");
++    return gUsbWakeRc;
++}
+ extern uint32_t gStrongFakeWakeGen;
+ void sheng_display_standby_wake_async(void) { ++gStrongFakeWakeGen; gOrder.push_back("standby_wake"); }
+ void sheng_backlight_reconcile_wake(uint32_t wake_gen) { ++gBacklightReconcileCalls; gBacklightLastGen = wake_gen; }
+@@ -188,10 +217,27 @@ int main() {
+     resetTlmm(false);
+ 
+     // 1. 30 s WillSleep window + lid open + prepare() + WillNotSleep reconciliation.
++    //    Verify ALL 11 hooks obey APSS DRV ordering (USB quiesced LAST after display standby;
++    //    USB woken FIRST while sheng_system_sleeping is still 1, before standby/DP/Wi-Fi).
+     gOrder.clear();
++    gAlsQuiesceRc = 1; gVideoQuiesceRc = 1; gUsbQuiesceRc = 1; gUsbWakeRc = 1;
+     sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+     CHECK(sheng_system_sleeping == 1u);
+-    CHECK(gOrder.size() == 2 && gOrder[0] == "dp_quiesce" && gOrder[1] == "standby_quiesce");
++    CHECK(gOrder.size() == 11 &&
++          gOrder[0] == "als_quiesce" && gOrder[1] == "audio_quiesce" &&
++          gOrder[2] == "bt_quiesce" && gOrder[3] == "gpu_quiesce" &&
++          gOrder[4] == "cpufreq_quiesce" && gOrder[5] == "video_quiesce" &&
++          gOrder[6] == "awdl_quiesce" && gOrder[7] == "wifi_quiesce" &&
++          gOrder[8] == "dp_quiesce" && gOrder[9] == "standby_quiesce" &&
++          gOrder[10] == "usb_quiesce");
++    const uint32_t expectedAll = SHENG_SLEEP_Q_ALS | SHENG_SLEEP_Q_AUDIO | SHENG_SLEEP_Q_BT |
++                                 SHENG_SLEEP_Q_GPU | SHENG_SLEEP_Q_CPUFREQ | SHENG_SLEEP_Q_VIDEO |
++                                 SHENG_SLEEP_Q_AWDL | SHENG_SLEEP_Q_WIFI | SHENG_SLEEP_Q_DP |
++                                 SHENG_SLEEP_Q_DISPLAY | SHENG_SLEEP_Q_USB;
++    CHECK(__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) == expectedAll);
++    CHECK(gGenAtAlsQuiesce == 1u && __atomic_load_n(&sheng_system_sleep_gen, __ATOMIC_ACQUIRE) == 1u);
++    CHECK(gMaskAtVideoQuiesce == 0u && gUsbQuiescingAtVideoQuiesce == 0u);
++    CHECK(gUsbQuiescingDuringUsbQuiesce == 1u && __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 1u);
+     const uint64_t gen1State = __atomic_load_n(&gSleepGenState, __ATOMIC_ACQUIRE);
+     CHECK(sheng_sleep_state_active(gen1State) == 1u && sheng_sleep_state_intent(gen1State) == 0u);
+ 
+@@ -208,11 +254,19 @@ int main() {
+     CHECK(*reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) == 1u);
+     restore();
+ 
+-    // WillNotSleep clears sleeping, notifies keyboard & backlight, and requests user activity.
++    // WillNotSleep restores USB APSS votes FIRST (while sheng_system_sleeping == 1), then clears sleeping,
++    // notifies keyboard & backlight, resumes standby/DP/Wi-Fi, and requests user activity.
++    gOrder.clear();
++    gSleepingAtUsbWake = 0;
+     gKbReconcileCalls = 0; gBacklightReconcileCalls = 0;
+     root.userActiveReasons.clear();
+     sleepWake(nullptr, nullptr, kIOMessageSystemWillNotSleep, nullptr, nullptr, 0);
+     CHECK(sheng_system_sleeping == 0u);
++    CHECK(__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) == 0u);
++    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 0u);
++    CHECK(gSleepingAtUsbWake == 1u);
++    CHECK(gOrder.size() == 4 && gOrder[0] == "usb_wake" && gOrder[1] == "standby_wake" &&
++          gOrder[2] == "dp_wake" && gOrder[3] == "wifi_wake");
+     CHECK(__atomic_load_n(&gSleepGenState, __ATOMIC_ACQUIRE) == 0ull);
+     CHECK(gKbReconcileCalls == 1u && gBacklightReconcileCalls == 1u && gBacklightLastGen == gStrongFakeWakeGen && gStrongFakeWakeGen == 1u);
+     CHECK(root.userActiveReasons.size() == 1 && root.userActiveReasons[0] == "sheng lid");
+@@ -296,6 +350,68 @@ int main() {
+     CHECK(gKbReconcileCalls == 1u);
+     CHECK(root.userActiveReasons.size() == 1 && root.userActiveReasons[0] == "sheng power");
+ 
++    // 6. Return-coded quiesce masks (ALS, video, USB): 0 or <0 leaves corresponding bit clear;
++    //    WillPowerOn wakes USB FIRST (before IOKit setPowerState(ON)) while sheng_system_sleeping == 1,
++    //    and HasPoweredOn still runs idempotent usb_wake before standby/DP/Wi-Fi.
++    setLidOpen(false);
++    gAlsQuiesceRc = 0; gVideoQuiesceRc = 0; gUsbQuiesceRc = 0;
++    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
++    const uint32_t partialMask = __atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE);
++    CHECK((partialMask & (SHENG_SLEEP_Q_ALS | SHENG_SLEEP_Q_VIDEO | SHENG_SLEEP_Q_USB)) == 0u);
++    gOrder.clear();
++    gSleepingAtUsbWake = 0;
++    sleepWake(nullptr, nullptr, kIOMessageSystemWillPowerOn, nullptr, nullptr, 0);
++    CHECK(sheng_system_sleeping == 1u && gSleepingAtUsbWake == 1u);
++    CHECK(gOrder.size() == 1 && gOrder[0] == "usb_wake");
++    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
++    CHECK(sheng_system_sleeping == 0u);
++    CHECK(gOrder.size() == 5 && gOrder[0] == "usb_wake" && gOrder[1] == "usb_wake" &&
++          gOrder[2] == "standby_wake" && gOrder[3] == "dp_wake" && gOrder[4] == "wifi_wake");
++
++    gAlsQuiesceRc = 1; gVideoQuiesceRc = 1; gUsbQuiesceRc = -1; gUsbWakeRc = -1;
++    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
++    CHECK(gMaskAtVideoQuiesce == 0u && gUsbQuiescingAtVideoQuiesce == 0u && gUsbQuiescingDuringUsbQuiesce == 1u);
++    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 0u);
++    CHECK((__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) & SHENG_SLEEP_Q_USB) == 0u);
++    CHECK((__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) & (SHENG_SLEEP_Q_ALS | SHENG_SLEEP_Q_VIDEO)) ==
++          (SHENG_SLEEP_Q_ALS | SHENG_SLEEP_Q_VIDEO));
++    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
++    CHECK(__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) == 0u);
++    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 0u);
++
++    // 7. USB wake failure (usbWakeRc < 0) keeps sheng_usb_sleep_quiescing==1 protecting TCS 2,
++    //    and a subsequent back-to-back WillSleep (dark-wake re-sleep with usbQuiesceRc==0)
++    //    clears sheng_sleep_quiesce_mask at entry while preserving sheng_usb_sleep_quiescing==1
++    //    until a real qcom_dwc3_sleep_wake() >= 0 succeeds!
++    gUsbQuiesceRc = 1; gUsbWakeRc = -1;
++    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
++    CHECK((__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) & SHENG_SLEEP_Q_USB) != 0u);
++    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 1u);
++    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
++    CHECK(__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) == 0u);
++    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 1u); // still guarded because wake failed!
++    // Re-sleep while USB still quiesced (usbRc==0 "already quiesced"): mask clears at entry, TCS 2 guard stays 1!
++    gMaskAtVideoQuiesce = 0xffffffffu; gUsbQuiescingAtVideoQuiesce = 0u;
++    gUsbQuiesceRc = 0;
++    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
++    CHECK(gMaskAtVideoQuiesce == 0u && gUsbQuiescingAtVideoQuiesce == 1u);
++    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 1u);
++    CHECK((__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) & SHENG_SLEEP_Q_USB) != 0u);
++    // Clean wake (usbWakeRc == 1) clears both sheng_usb_sleep_quiescing and sheng_sleep_quiesce_mask;
++    // then next normal Sleep #2 sees both 0 at video_quiesce!
++    gUsbWakeRc = 1;
++    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
++    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 0u);
++    CHECK(__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) == 0u);
++    gMaskAtVideoQuiesce = 0xffffffffu; gUsbQuiescingAtVideoQuiesce = 0xffffffffu;
++    gUsbQuiesceRc = 0;
++    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
++    CHECK(gMaskAtVideoQuiesce == 0u && gUsbQuiescingAtVideoQuiesce == 0u);
++    CHECK(__atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 0u);
++    CHECK((__atomic_load_n(&sheng_sleep_quiesce_mask, __ATOMIC_ACQUIRE) & SHENG_SLEEP_Q_USB) == 0u);
++    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
++    gUsbQuiesceRc = 1; gUsbWakeRc = 1;
++
+     printf("sheng sleep integration host: %u checks PASS\n", gChecks);
+     return 0;
+ }
+-- 
+2.56.0.windows.3
+
