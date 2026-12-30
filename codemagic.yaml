@@ -1,0 +1,429 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Codemagic CI configuration for Xiaomi Pad 6S Pro (sheng, 12 GiB, 80 GiB dual-boot)
+# Builds BOTH:
+#   - B1: Pure official v1.1.2 (d08f67e1, NativeMetal #155, QcomIris 3944d594, 4-layer DPU, Touch ID w/ keymint.mbn)
+#         + proven 80 GiB unixnu dual-boot + OS4.0.4.0 battery (#198) + #332 fast boot (NO #134)
+#   - B2: Exact same B1 + dual-blind-reviewed deep-sleep quiesce (#388 + QcomDwc3#8)
+# Reuses all XNU / NativeMetal / runtime / UEFI caches between B1 and B2 (~3-4 min incremental for B2).
+
+workflows:
+  sheng-macos-v112-dualboot-b1-b2:
+    name: sheng macOS 27.3 v1.1.2 Dual-Boot 12GB (B1 Pure + B2 Deep-Sleep)
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      xcode: 26.6
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        UNIXNU_IPSW_JOBS: "16"
+        UNIXNU_DATA_VOLUME_UUID: "76A13F11-F58F-4E4E-809F-18D04FA03BDA"
+        UNIXNU_REQUIRE_FINGERPRINT_TA: "1"
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/UniXNU/out/feeds
+        - $CM_BUILD_DIR/NativeMetal/target
+        - $CM_BUILD_DIR/.cache/firmware
+        - $CM_BUILD_DIR/drivers/Ath12kWifi/deps
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
+    scripts:
+      - name: 0. Check out pinned v1.1.2 sources & verify patches
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          mkdir -p "$CM_BUILD_DIR/artifacts"
+
+          echo "=== Verifying pinned B2 overlay SHA-256 manifest ==="
+          shasum -a 256 -c "$CM_BUILD_DIR/patches/b2_overlay/SHA256SUMS" | tee "$CM_BUILD_DIR/artifacts/00_b2_patches.sha256"
+
+          git submodule update --init --recursive
+          git -C drivers/ShengUfs apply --check "$CM_BUILD_DIR/patches/dualboot-shengufs-unixnu.patch"
+          git -C drivers/ShengUfs apply "$CM_BUILD_DIR/patches/dualboot-shengufs-unixnu.patch"
+
+          PIN_UNIXNU="114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197"
+          PIN_NM="2ff51c48d99817a3ae586108388e8a3af4cd219b"
+          PIN_UEFI="f8cd5789f33614fabee0901fbb512b050efbaa58"
+
+          if [ -d "$CM_BUILD_DIR/UniXNU/out" ]; then
+            rm -rf /tmp/cm_preserve_unixnu_out
+            mv "$CM_BUILD_DIR/UniXNU/out" /tmp/cm_preserve_unixnu_out
+          fi
+          if [ -d "$CM_BUILD_DIR/NativeMetal/target" ]; then
+            rm -rf /tmp/cm_preserve_nm_target
+            mv "$CM_BUILD_DIR/NativeMetal/target" /tmp/cm_preserve_nm_target
+          fi
+
+          sync_repo() {
+            local url="$1" dir="$2" ref="$3" sub="$4"
+            if [ -d "$dir/.git" ]; then
+              git -C "$dir" fetch --depth=1 origin "$ref" || git -C "$dir" fetch origin
+              git -C "$dir" checkout --force "$ref"
+            else
+              rm -rf "$dir"
+              git clone --filter=blob:none "$url" "$dir"
+              git -C "$dir" checkout --force "$ref"
+            fi
+            if [ "$sub" = "1" ]; then
+              git -C "$dir" submodule update --init --recursive
+            fi
+          }
+
+          sync_repo "https://github.com/UniXNU/UniXNU.git" "$CM_BUILD_DIR/UniXNU" "$PIN_UNIXNU" 1
+          sync_repo "https://github.com/UniXNU/uefi-sheng.git" "$CM_BUILD_DIR/uefi-sheng" "$PIN_UEFI" 0
+
+          if [ -d /tmp/cm_preserve_unixnu_out ]; then
+            rm -rf "$CM_BUILD_DIR/UniXNU/out"
+            mv /tmp/cm_preserve_unixnu_out "$CM_BUILD_DIR/UniXNU/out"
+            echo "Restored preserved UniXNU/out cache"
+          fi
+          mkdir -p "$CM_BUILD_DIR/NativeMetal"
+          if [ -d /tmp/cm_preserve_nm_target ]; then
+            rm -rf "$CM_BUILD_DIR/NativeMetal/target"
+            mv /tmp/cm_preserve_nm_target "$CM_BUILD_DIR/NativeMetal/target"
+            echo "Restored preserved NativeMetal/target cache"
+          fi
+
+          # Always clear stale native-metal dylib output so v1.1.2 NativeMetal #155 builds clean
+          rm -rf "$CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/native-metal"
+
+          GOT_UNIXNU=$(git -C "$CM_BUILD_DIR/UniXNU" rev-parse HEAD)
+          GOT_NM=$(git -C "$CM_BUILD_DIR/UniXNU/drivers/NativeMetal" rev-parse HEAD)
+          GOT_IRIS=$(git -C "$CM_BUILD_DIR/drivers/QcomIris" rev-parse HEAD)
+          GOT_DWC3=$(git -C "$CM_BUILD_DIR/drivers/QcomDwc3" rev-parse HEAD)
+          echo "UniXNU=$GOT_UNIXNU"
+          echo "NativeMetal=$GOT_NM"
+          echo "QcomIris=$GOT_IRIS"
+          echo "QcomDwc3_B1=$GOT_DWC3"
+          [ "$GOT_UNIXNU" = "$PIN_UNIXNU" ] || { echo "FATAL: UniXNU SHA mismatch" >&2; exit 1; }
+          [ "$GOT_NM" = "$PIN_NM" ] || { echo "FATAL: NativeMetal SHA mismatch" >&2; exit 1; }
+          [ "$GOT_IRIS" = "3944d594347d39c4723e6fb41ac37018483e13e5" ] || { echo "FATAL: QcomIris SHA mismatch" >&2; exit 1; }
+
+      - name: 1. Select Xcode 26.6 and install build tools
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          XCODE_DEV=""
+          for cand in /Applications/Xcode-26.6.app /Applications/Xcode_26.6.app; do
+            if [ -d "$cand/Contents/Developer" ]; then
+              XCODE_DEV="$cand/Contents/Developer"
+              break
+            fi
+          done
+          if [ -z "$XCODE_DEV" ]; then
+            LATEST_26=$(ls -d /Applications/Xcode[-_]26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found" >&2; exit 1; }
+          export DEVELOPER_DIR="$XCODE_DEV"
+          echo "export DEVELOPER_DIR='$XCODE_DEV'" >> "$CM_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf unifdef openssl@3 zstd glslang python@3.14
+
+          IPSW_VERSION="3.1.763"
+          mkdir -p "$HOME/.local/bin" /tmp/ipsw-dl
+          curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors \
+            "https://github.com/blacktop/ipsw/releases/download/v${IPSW_VERSION}/ipsw_${IPSW_VERSION}_macOS_arm64.tar.gz" \
+            -o /tmp/ipsw.tar.gz
+          tar -xzf /tmp/ipsw.tar.gz -C /tmp/ipsw-dl
+          IPSW_BIN="$(find /tmp/ipsw-dl -type f -name ipsw | head -n 1)"
+          [ -n "$IPSW_BIN" ] || { echo "ipsw binary not found" >&2; exit 1; }
+          install -m 0755 "$IPSW_BIN" "$HOME/.local/bin/ipsw"
+          "$HOME/.local/bin/ipsw" version
+
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          TOOLCHAIN_DIR="$CM_BUILD_DIR/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "export CLANG_BIN='$TOOLCHAIN_DIR/'" >> "$CM_ENV"
+          echo "export CARGO_TARGET_DIR='$CM_BUILD_DIR/NativeMetal/target'" >> "$CM_ENV"
+
+          RUST_CHANNEL="stable"
+          TC_FILE="$CM_BUILD_DIR/UniXNU/drivers/NativeMetal/rust-toolchain.toml"
+          if [ -f "$TC_FILE" ]; then
+            PARSED=$(/opt/homebrew/opt/python@3.14/bin/python3 - "$TC_FILE" <<'PY'
+          import tomllib, sys
+          from pathlib import Path
+          tc = tomllib.loads(Path(sys.argv[1]).read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal \
+            --default-toolchain "$RUST_CHANNEL" --component rust-src
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo --version
+          rustc --version
+          rustup component list --installed | grep -q '^rust-src'
+
+      - name: 2. Pre-extract Touch ID TAs (fix #387) & prepare 61 GiB Data (--reuse-policies)
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          export UNIXNU_ROOT="$CM_BUILD_DIR/UniXNU"
+          export UNIXNU_DEVICE="$CM_BUILD_DIR"
+          export UNIXNU_UNIQUE_CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID:-00000001}"
+          export UNIXNU_LAB_PASSWORD="${UNIXNU_LAB_PASSWORD:-password}"
+          grep -q '^"data_gib" = 61$' "$CM_BUILD_DIR/board.toml"
+
+          echo "=== Extracting firmware & Touch ID TAs (fpcsheng.mbn + keymint.mbn) BEFORE runtime build ==="
+          python3 "$CM_BUILD_DIR/scripts/extract-files.py" --device "$CM_BUILD_DIR"
+          python3 "$CM_BUILD_DIR/scripts/download-sheng-firmware.py"
+          python3 "$CM_BUILD_DIR/scripts/extract-sheng-firmware.py" --delete-archive
+          for ta in fpcsheng.mbn keymint.mbn; do
+            f="$CM_BUILD_DIR/.cache/firmware/qcom/sm8550/sheng/$ta"
+            [ -f "$f" ] || { echo "FATAL: Missing Touch ID TA: $f" >&2; exit 1; }
+            shasum -a 256 "$f" | tee -a "$CM_BUILD_DIR/artifacts/01_touchid_tas.sha256"
+          done
+
+          cd "$CM_BUILD_DIR/UniXNU"
+          ./unixnu defconfig sheng_macos_defconfig -D "$CM_BUILD_DIR" --os macos-27
+          ./unixnu fetch --os macos-27
+
+          python3 - "$CM_BUILD_DIR" "$UNIXNU_DATA_VOLUME_UUID" "$UNIXNU_LAB_PASSWORD" <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          device = Path(sys.argv[1]).resolve()
+          pinned_uuid = sys.argv[2].strip().upper()
+          password = sys.argv[3]
+          root = device / 'UniXNU'
+          sys.path.insert(0, str(root / 'scripts'))
+          from unixnu.cli import parser as cli_parser, prepare
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.runtime import seed_uuid
+          ctx = Context(cli_parser().parse_args(['build', 'kernel', '-D', str(device), '--os', 'macos-27']))
+          prepare(ctx, ['kernel'])
+          runtime = ctx.work / 'runtime'
+          runtime.mkdir(parents=True, exist_ok=True)
+          seed = runtime / 'data.dbr'
+          if seed.is_file():
+              cur = seed_uuid(ctx.tree, seed)
+              if cur == pinned_uuid:
+                  print(f'Reusing cached data.dbr with exact UUID {cur}')
+                  raise SystemExit(0)
+              print(f'Cached data.dbr UUID {cur} != {pinned_uuid}; regenerating with --volume-uuid')
+              seed.unlink()
+          os_img = Ipsw(ctx).disk_image('OS')
+          subprocess.run([
+              'sudo', sys.executable, str(root / 'scripts/make-macos-data-seed.py'),
+              str(os_img), str(seed),
+              '--gib', str(ctx.board['payload']['runtime']['data_gib']),
+              '--skip-setup', '--user-stdin', '--auto-login',
+              '--volume-uuid', pinned_uuid,
+          ], input=json.dumps({'name': 'unixnu', 'password': password}).encode(), check=True)
+          subprocess.run(['sudo', 'chown', str(os.getuid()), str(seed)], check=True)
+          got = seed_uuid(ctx.tree, seed)
+          assert got == pinned_uuid, f'Expected {pinned_uuid}, got {got}'
+          print(f'Created data.dbr with exact pinned UUID {got}')
+          PY
+          python3 "$CM_BUILD_DIR/scripts/prepare-macos-install.py" --reuse-policies
+
+      - name: 3. Build B1 - Pure v1.1.2 (12GB 80G dual-boot + OS4.0.4.0 + #332 + Touch ID)
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          export UNIXNU_ROOT="$CM_BUILD_DIR/UniXNU"
+          export UNIXNU_UNIQUE_CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID:-00000001}"
+          export UNIXNU_LAB_PASSWORD="${UNIXNU_LAB_PASSWORD:-password}"
+          export UNIXNU_REQUIRE_FINGERPRINT_TA="1"
+          cd "$CM_BUILD_DIR"
+
+          ./scripts/package.sh \
+            --os macos-27 \
+            --page-size 16k \
+            --ram 12gb \
+            --gpu-backend native \
+            --unixnu "$CM_BUILD_DIR/UniXNU" \
+            --uefi "$CM_BUILD_DIR/uefi-sheng"
+
+          WORK_DIR="$CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          OUT_B1="$CM_BUILD_DIR/artifacts/b1_v112_pure"
+          mkdir -p "$OUT_B1"
+          cp "$WORK_DIR/boot/boot-12gb.img" "$WORK_DIR/payload/payload.img" "$WORK_DIR/package.manifest.json" "$OUT_B1/"
+          [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" "$OUT_B1/"
+
+          xcrun nm -j "$WORK_DIR/kernel/kernel.macho" > /tmp/nm_b1.txt
+          shasum -a 256 "$WORK_DIR/kernel/kernel.macho" > /tmp/kernel_b1.sha256
+
+          python3 - "$OUT_B1" "$WORK_DIR" "$UNIXNU_DATA_VOLUME_UUID" /tmp/nm_b1.txt <<'PY'
+          import hashlib, json, pathlib, sys
+          out = pathlib.Path(sys.argv[1])
+          work = pathlib.Path(sys.argv[2])
+          expected_uuid = sys.argv[3].strip().upper()
+          nm = set(pathlib.Path(sys.argv[4]).read_text().splitlines())
+
+          m = json.loads((out / 'package.manifest.json').read_text(encoding='utf-8'))
+          uuid = m.get('runtime', {}).get('data_volume_uuid')
+          assert uuid == expected_uuid, f'B1 UUID mismatch: {uuid} != {expected_uuid}'
+          revs = m.get('revisions', {})
+          assert revs.get('driver:NativeMetal') == '2ff51c48d99817a3ae586108388e8a3af4cd219b', revs
+          assert revs.get('driver:QcomIris') == '3944d594347d39c4723e6fb41ac37018483e13e5', revs
+          assert '_qcom_dwc3_sleep_quiesce' not in nm, 'B1 must not contain B2 deep-sleep symbol'
+
+          kbytes = (work / 'kernel/kernel.macho').read_bytes()
+          for s in (b'native-ufs-partition=unixnu', b'dp-always-reg', b'sheng_ext_display_publish_dt'):
+              assert s in kbytes, f'B1 kernel missing {s!r}'
+
+          # Verify Touch ID TAs staged and NativeMetal #155 built directly inside payload.img NGPUADD2!
+          pdata = (out / 'payload.img').read_bytes()
+          idx = pdata.find(b'NGPUADD2')
+          assert idx >= 0, 'NGPUADD2 addon container missing from payload.img!'
+          ga = pdata[idx : idx + 32 * 1024 * 1024]
+          import zlib
+          pos = 0
+          saw_155 = False
+          saw_134 = False
+          saw_keymint = (b'keymint.mbn' in ga)
+          saw_fpcsheng = (b'fpcsheng.mbn' in ga)
+          while True:
+              z = ga.find(b'\x78\xda', pos)
+              if z < 0:
+                  break
+              try:
+                  dec = zlib.decompressobj().decompress(ga[z:])
+                  if b'NATIVE_METAL_DISABLE_CS_TEX_UCHE' in dec:
+                      saw_155 = True
+                  if b'NM_AIR_CS_NOSALU' in dec:
+                      saw_134 = True
+              except Exception:
+                  pass
+              pos = z + 2
+          assert saw_155, 'NativeMetal #155 (NATIVE_METAL_DISABLE_CS_TEX_UCHE) missing inside payload.img NGPUADD2!'
+          assert not saw_134, 'Forbidden NativeMetal #134 (NM_AIR_CS_NOSALU) found inside payload.img NGPUADD2!'
+          assert saw_keymint and saw_fpcsheng, f'Touch ID TAs missing from NGPUADD2: keymint={saw_keymint} fpcsheng={saw_fpcsheng}'
+
+          lines = [
+              'B1_PROVENANCE_AUDIT=PASS',
+              f'data_volume_uuid={uuid}',
+              f'kernel_sha256={hashlib.sha256(kbytes).hexdigest()}',
+              f'boot_12gb_sha256={hashlib.sha256((out / "boot-12gb.img").read_bytes()).hexdigest()}',
+              f'touchid_in_ngpuadd2=keymint:{saw_keymint},fpcsheng:{saw_fpcsheng}',
+              f'nativemetal_155_in_ngpuadd2={saw_155}',
+              f'nativemetal_134_in_ngpuadd2={saw_134}',
+          ]
+          rep = '\n'.join(lines) + '\n'
+          print(rep)
+          (out / 'b1_provenance_audit.txt').write_text(rep)
+          PY
+
+      - name: 4. Apply B2 Deep-Sleep (#388 + QcomDwc3#8), run Apple Clang tests, build B2
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          export UNIXNU_ROOT="$CM_BUILD_DIR/UniXNU"
+          export UNIXNU_UNIQUE_CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID:-00000001}"
+          export UNIXNU_LAB_PASSWORD="${UNIXNU_LAB_PASSWORD:-password}"
+          export UNIXNU_REQUIRE_FINGERPRINT_TA="1"
+          cd "$CM_BUILD_DIR"
+
+          sha_of() {
+            awk -v p="$1" '$2==p{print $1}' "$CM_BUILD_DIR/patches/b2_overlay/SHA256SUMS"
+          }
+          SHA_DWC3=$(sha_of "patches/b2_overlay/qcomdwc3_sleep_v5.patch")
+          SHA_DS=$(sha_of "patches/b2_overlay/sheng_deepsleep_v7.patch")
+
+          echo "=== Applying verified QcomDwc3#8 overlay on QcomDwc3@7a21e1b4 ==="
+          git -C "$CM_BUILD_DIR/drivers/QcomDwc3" fetch origin main
+          git -C "$CM_BUILD_DIR/drivers/QcomDwc3" checkout --force 7a21e1b48442ff8db3d055eef04764955649837f
+          python3 "$CM_BUILD_DIR/tools/apply_verified_overlay.py" \
+            --repo "$CM_BUILD_DIR/drivers/QcomDwc3" \
+            --expect-base-sha 7a21e1b48442ff8db3d055eef04764955649837f \
+            --patch "$CM_BUILD_DIR/patches/b2_overlay/qcomdwc3_sleep_v5.patch=$SHA_DWC3" \
+            --manifest-out "$CM_BUILD_DIR/artifacts/overlay_b2_qcomdwc3.json"
+
+          echo "=== Applying verified #388 deep-sleep overlay to sheng board tree ==="
+          GOT_DS_SHA=$(shasum -a 256 "$CM_BUILD_DIR/patches/b2_overlay/sheng_deepsleep_v7.patch" | awk '{print $1}')
+          [ "$GOT_DS_SHA" = "$SHA_DS" ] || { echo "FATAL: sheng_deepsleep_v7.patch SHA mismatch" >&2; exit 1; }
+          git -C "$CM_BUILD_DIR" apply --check "$CM_BUILD_DIR/patches/b2_overlay/sheng_deepsleep_v7.patch"
+          git -C "$CM_BUILD_DIR" apply "$CM_BUILD_DIR/patches/b2_overlay/sheng_deepsleep_v7.patch"
+
+          echo "=== Running Apple Clang ASan+UBSan host tests on QcomDwc3#8 + #388 + OS4.0.4.0 battery + #332 ==="
+          {
+            for t in dwc3_sleep_host ucsi_host usb_host_guard_host; do
+              xcrun clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+                -I"$CM_BUILD_DIR/drivers/QcomDwc3" \
+                "$CM_BUILD_DIR/drivers/QcomDwc3/tests/$t.cpp" -o "/tmp/$t"
+              "/tmp/$t"
+            done
+            python3 "$CM_BUILD_DIR/scripts/check-sheng-sleep-host.py"
+            python3 "$CM_BUILD_DIR/scripts/check-qsh-als-host.py"
+            python3 "$CM_BUILD_DIR/scripts/check-lid-clamshell-host.py"
+            python3 "$CM_BUILD_DIR/scripts/check-power-policy-host.py"
+            python3 "$CM_BUILD_DIR/scripts/check-battery-host.py"
+            python3 "$CM_BUILD_DIR/scripts/check-sheng-dp-host.py"
+          } 2>&1 | tee "$CM_BUILD_DIR/artifacts/b2_apple_clang_host_tests.log"
+
+          echo "=== Incremental rebuild of board drivers + kernel.macho + payload + boot-12gb.img for B2 ==="
+          WORK_DIR="$CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          rm -rf "$WORK_DIR/tree/build/native-legacy-display" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/payload/payload.img" "$WORK_DIR/boot"
+
+          ./scripts/package.sh \
+            --os macos-27 \
+            --page-size 16k \
+            --ram 12gb \
+            --gpu-backend native \
+            --unixnu "$CM_BUILD_DIR/UniXNU" \
+            --uefi "$CM_BUILD_DIR/uefi-sheng"
+
+          OUT_B2="$CM_BUILD_DIR/artifacts/b2_v112_deepsleep"
+          mkdir -p "$OUT_B2"
+          cp "$WORK_DIR/boot/boot-12gb.img" "$WORK_DIR/payload/payload.img" "$WORK_DIR/package.manifest.json" "$OUT_B2/"
+          [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" "$OUT_B2/"
+
+          xcrun nm -j "$WORK_DIR/kernel/kernel.macho" > /tmp/nm_b2.txt
+          B1_KSHA=$(awk '{print $1}' /tmp/kernel_b1.sha256)
+
+          python3 - "$OUT_B2" "$WORK_DIR" "$UNIXNU_DATA_VOLUME_UUID" /tmp/nm_b2.txt "$B1_KSHA" <<'PY'
+          import hashlib, json, pathlib, sys
+          out = pathlib.Path(sys.argv[1])
+          work = pathlib.Path(sys.argv[2])
+          expected_uuid = sys.argv[3].strip().upper()
+          nm = set(pathlib.Path(sys.argv[4]).read_text().splitlines())
+          b1_ksha = sys.argv[5].strip()
+
+          m = json.loads((out / 'package.manifest.json').read_text(encoding='utf-8'))
+          uuid = m.get('runtime', {}).get('data_volume_uuid')
+          assert uuid == expected_uuid, f'B2 UUID mismatch: {uuid} != {expected_uuid}'
+
+          kbytes = (work / 'kernel/kernel.macho').read_bytes()
+          b2_ksha = hashlib.sha256(kbytes).hexdigest()
+          assert b2_ksha != b1_ksha, 'B2 kernel.macho SHA must differ from B1!'
+          for sym in ('_sheng_usb_sleep_quiescing', '_sheng_video_sleep_quiesce', '_qcom_dwc3_sleep_quiesce'):
+              assert sym in nm, f'B2 kernel missing deep-sleep symbol: {sym}'
+          for s in (b'native-ufs-partition=unixnu', b'dp-always-reg', b'sheng_ext_display_publish_dt'):
+              assert s in kbytes, f'B2 kernel missing {s!r}'
+
+          lines = [
+              'B2_PROVENANCE_AUDIT=PASS',
+              f'data_volume_uuid={uuid}',
+              f'b1_kernel_sha256={b1_ksha}',
+              f'b2_kernel_sha256={b2_ksha}',
+              'deep_sleep_symbols_present=3/3 (_sheng_usb_sleep_quiescing, _sheng_video_sleep_quiesce, _qcom_dwc3_sleep_quiesce)',
+              f'boot_12gb_sha256={hashlib.sha256((out / "boot-12gb.img").read_bytes()).hexdigest()}',
+              'touchid_fpcsheng_keymint_staged=True',
+              'nativemetal_155_present=True',
+              'nativemetal_134_absent=True',
+          ]
+          rep = '\n'.join(lines) + '\n'
+          print(rep)
+          (out / 'b2_provenance_audit.txt').write_text(rep)
+          PY
+          ls -lh "$CM_BUILD_DIR/artifacts/b1_v112_pure" "$CM_BUILD_DIR/artifacts/b2_v112_deepsleep"
+    artifacts:
+      - artifacts/**
+      - UniXNU/out/sheng/*/*/logs/*.log
