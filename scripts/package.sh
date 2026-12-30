@@ -283,6 +283,46 @@ if [ "$SKIP_EXTRACT" = 0 ] && [ -f "$DEVICE/scripts/extract-files.py" ]; then
   fi
 fi
 
+# [B2 v1.1.2] Fix ISS #387: extract Touch ID TAs (fpcsheng.mbn + keymint.mbn) BEFORE runtime build.
+if [ "$SKIP_EXTRACT" = 0 ] && [ -f "$DEVICE/scripts/download-sheng-firmware.py" ] && [ -f "$DEVICE/scripts/extract-sheng-firmware.py" ]; then
+  UNIXNU_DEVICE="$DEVICE" python3 "$DEVICE/scripts/download-sheng-firmware.py"
+  UNIXNU_DEVICE="$DEVICE" python3 "$DEVICE/scripts/extract-sheng-firmware.py" --delete-archive
+  for _ta in fpcsheng.mbn keymint.mbn; do
+    [ -f "$DEVICE/.cache/firmware/qcom/sm8550/sheng/$_ta" ] || { echo "FATAL: missing Touch ID TA: $_ta" >&2; exit 1; }
+  done
+  export UNIXNU_REQUIRE_FINGERPRINT_TA=1
+fi
+
+# [B2 v1.1.2] Force fresh NativeMetal #155 (2ff51c48) dylib build instead of reusing older cached dylibs.
+rm -rf "$ROOT/out/sheng/$OS_PROFILE/sheng_macos/tree/build/native-metal"
+
+# [B2 v1.1.2] Apply verified QcomDwc3#8 deep-sleep RPMh quiesce overlay & run Apple Clang host tests.
+if [ -f "$DEVICE/patches/b2_overlay/qcomdwc3_sleep_v5.patch" ] && [ -f "$DEVICE/patches/b2_overlay/SHA256SUMS" ]; then
+  _sha_dwc3=$(awk '$2=="patches/b2_overlay/qcomdwc3_sleep_v5.patch"{print $1}' "$DEVICE/patches/b2_overlay/SHA256SUMS")
+  if ! grep -q "qcom_dwc3_sleep_quiesce" "$DEVICE/drivers/QcomDwc3/QcomDwc3.cpp" 2>/dev/null; then
+    git -C "$DEVICE/drivers/QcomDwc3" fetch origin main
+    git -C "$DEVICE/drivers/QcomDwc3" checkout --force 7a21e1b48442ff8db3d055eef04764955649837f
+    python3 "$DEVICE/tools/apply_verified_overlay.py" \
+      --repo "$DEVICE/drivers/QcomDwc3" \
+      --expect-base-sha 7a21e1b48442ff8db3d055eef04764955649837f \
+      --patch "$DEVICE/patches/b2_overlay/qcomdwc3_sleep_v5.patch=$_sha_dwc3"
+  fi
+  if [ "$(uname -s)" = "Darwin" ]; then
+    echo "=== [B2] Running Apple Clang ASan+UBSan host tests (QcomDwc3#8 + #388 + OS4.0.4.0 + #332) ==="
+    for _t in dwc3_sleep_host ucsi_host usb_host_guard_host; do
+      xcrun clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+        -I"$DEVICE/drivers/QcomDwc3" "$DEVICE/drivers/QcomDwc3/tests/$_t.cpp" -o "/tmp/$_t"
+      "/tmp/$_t"
+    done
+    python3 "$DEVICE/scripts/check-sheng-sleep-host.py"
+    python3 "$DEVICE/scripts/check-qsh-als-host.py"
+    python3 "$DEVICE/scripts/check-lid-clamshell-host.py"
+    python3 "$DEVICE/scripts/check-power-policy-host.py"
+    python3 "$DEVICE/scripts/check-battery-host.py"
+    python3 "$DEVICE/scripts/check-sheng-dp-host.py"
+  fi
+fi
+
 run_unixnu() {
   if [ -n "$DEFCONFIG_OVERRIDE" ]; then
     python3 - "$ROOT" "$DEVICE" "$DEFCONFIG_OVERRIDE" "$@" <<'PY'
@@ -344,4 +384,37 @@ if [ -f "$WORK_DIR/boot/boot.img" ]; then
     run_unixnu "${FW_ARGS[@]}"
     run_unixnu "${IMG_ARGS[@]}"
   done
+fi
+
+# [B2 v1.1.2] Strict post-build binary provenance audit before artifact upload.
+if [ -f "$WORK_DIR/kernel/kernel.macho" ] && [ -f "$WORK_DIR/payload/payload.img" ]; then
+  xcrun nm -j "$WORK_DIR/kernel/kernel.macho" > /tmp/nm_b2_pkg.txt
+  python3 - "$WORK_DIR" /tmp/nm_b2_pkg.txt <<'PY'
+import hashlib, pathlib, sys, zlib
+work = pathlib.Path(sys.argv[1])
+nm = set(pathlib.Path(sys.argv[2]).read_text().splitlines())
+kbytes = (work / 'kernel/kernel.macho').read_bytes()
+for sym in ('_sheng_usb_sleep_quiescing', '_sheng_video_sleep_quiesce', '_qcom_dwc3_sleep_quiesce'):
+    assert sym in nm, f'B2 kernel missing deep-sleep symbol: {sym}'
+for s in (b'native-ufs-partition=unixnu', b'dp-always-reg', b'sheng_ext_display_publish_dt'):
+    assert s in kbytes, f'B2 kernel missing {s!r}'
+pdata = (work / 'payload/payload.img').read_bytes()
+idx = pdata.find(b'NGPUADD2')
+assert idx >= 0, 'NGPUADD2 missing from payload.img'
+ga = pdata[idx : idx + 32 * 1024 * 1024]
+pos, saw_155, saw_134 = 0, False, False
+while True:
+    z = ga.find(b'\x78\xda', pos)
+    if z < 0: break
+    try:
+        dec = zlib.decompressobj().decompress(ga[z:])
+        if b'NATIVE_METAL_DISABLE_CS_TEX_UCHE' in dec: saw_155 = True
+        if b'NM_AIR_CS_NOSALU' in dec: saw_134 = True
+    except Exception:
+        pass
+    pos = z + 2
+assert saw_155 and not saw_134, f'NativeMetal mismatch: 155={saw_155} 134={saw_134}'
+assert b'keymint.mbn' in ga and b'fpcsheng.mbn' in ga, 'Touch ID TAs missing from NGPUADD2!'
+print('B2_V112_PROVENANCE_AUDIT=PASS', 'kernel_sha256=' + hashlib.sha256(kbytes).hexdigest())
+PY
 fi
