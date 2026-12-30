@@ -1,0 +1,4 @@
+fc63747973a85949cf381f4fe029cda7e68ed7259df1dc23d5e60d45370ff528  patches/dualboot-shengufs-unixnu.patch
+93455b77aa3416620d8777466ab73175d64288b36ed2dc445fa42f292c4ee681  patches/ci_26c91/0001-xnuprelink-add-26C91-fileset-symbols.patch
+875dde385c4199382a4c4b4c6475e079ae5795a7da731a6a4051905b8f346a12  patches/ci_26c91/0002-unixnu-add-macos-27.3.1-26C91-os-profile.patch
+3b4688c572fe7a91908fed3f3d6dd4e2e0bebefeda92732b499984a01fbb05ea  patches/ci_26c91/0003-qcabluetooth-add-macos-27.3.1-26C91-bluetoothd.patch

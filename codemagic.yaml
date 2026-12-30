@@ -1,0 +1,401 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Codemagic CI workflow for Xiaomi Pad 6S Pro (sheng, 12 GiB)
+# Verifies macOS 27.3.1 (26C91) independent OS profile + 26C5035r non-regression on v1.1.2
+# (UniXNU@114d5fa7, NativeMetal@2ff51c48 with #155 A740 barrier fix, QcomIris@3944d594).
+# Enforces strict explicit exit-code checking (no `(set -e; ...) || ...` masks) + corrupt-patch
+# negative-control self-test before building or publishing artifacts.
+
+workflows:
+  sheng-macos-v112-26c91-12gb:
+    name: sheng v1.1.2 macOS 27.3.1 (26C91) + #155 + 26C5035r non-regression (12GB)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 26.6
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        UNIXNU_IPSW_JOBS: "16"
+        UNIXNU_DATA_VOLUME_UUID: "76A13F11-F58F-4E4E-809F-18D04FA03BDA"
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/UniXNU/out/feeds
+        - $CM_BUILD_DIR/NativeMetal/target
+        - $CM_BUILD_DIR/.cache/firmware
+        - $CM_BUILD_DIR/drivers/Ath12kWifi/deps
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3.1-26C91/sheng_macos/xnu-inputs.json
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3.1-26C91/sheng_macos/tree/build/xnu
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3.1-26C91/sheng_macos/tree/.cache/xnu-work
+        - $CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3.1-26C91/sheng_macos/tree/.cache/fakeroot
+    scripts:
+      - name: Strict fail-fast patch check, corrupt-patch negative control & companion checkout
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          mkdir -p "$CM_BUILD_DIR/artifacts"
+
+          apply_pinned_patch() {
+            local repo_dir="$1" patch_file="$2" expected_sha="$3"
+            local actual_sha
+            if [ ! -f "$patch_file" ]; then
+              echo "FATAL: missing patch $patch_file" >&2
+              return 1
+            fi
+            actual_sha=$(shasum -a 256 "$patch_file" | awk '{print $1}')
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              echo "FATAL: SHA-256 mismatch for $patch_file: got $actual_sha expected $expected_sha" >&2
+              return 1
+            fi
+            if ! git -C "$repo_dir" apply --check "$patch_file"; then
+              echo "FATAL: git apply --check failed for $patch_file on $repo_dir" >&2
+              return 1
+            fi
+            if ! git -C "$repo_dir" apply "$patch_file"; then
+              echo "FATAL: git apply failed for $patch_file on $repo_dir" >&2
+              return 1
+            fi
+            echo "APPLIED_OK: $patch_file ($actual_sha) -> $repo_dir"
+            return 0
+          }
+
+          echo "=== Negative control: corrupt patch MUST fail fast with non-zero exit ==="
+          rm -rf /tmp/neg_patch_repo /tmp/neg_corrupt.patch
+          git init -q /tmp/neg_patch_repo
+          echo "hello" > /tmp/neg_patch_repo/a.txt
+          git -C /tmp/neg_patch_repo add a.txt
+          git -C /tmp/neg_patch_repo -c user.name=ci -c user.email=ci@local commit -q -m init
+          printf 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-WRONG_CONTEXT\n+corrupt\n' > /tmp/neg_corrupt.patch
+          CORRUPT_SHA=$(shasum -a 256 /tmp/neg_corrupt.patch | awk '{print $1}')
+          set +e
+          apply_pinned_patch /tmp/neg_patch_repo /tmp/neg_corrupt.patch "$CORRUPT_SHA"
+          NEG_RC=$?
+          set -e
+          if [ "$NEG_RC" -eq 0 ]; then
+            echo "FATAL: corrupt-patch negative control unexpectedly succeeded!" >&2
+            exit 1
+          fi
+          echo "NEG_CTRL_CORRUPT_PATCH_ABORT=PASS (exit=$NEG_RC)" | tee "$CM_BUILD_DIR/artifacts/failfast_negative_control.txt"
+          rm -rf /tmp/neg_patch_repo /tmp/neg_corrupt.patch
+
+          echo "=== Initializing board submodules (v1.1.2) ==="
+          git submodule update --init --recursive
+
+          echo "=== Verifying pinned patch SHA-256 manifest ==="
+          shasum -a 256 -c "$CM_BUILD_DIR/patches/ci_26c91/SHA256SUMS" | tee "$CM_BUILD_DIR/artifacts/patch_manifest.sha256"
+
+          SHA_UFS=$(awk '$2=="patches/dualboot-shengufs-unixnu.patch"{print $1}' "$CM_BUILD_DIR/patches/ci_26c91/SHA256SUMS")
+          SHA_0001=$(awk '$2=="patches/ci_26c91/0001-xnuprelink-add-26C91-fileset-symbols.patch"{print $1}' "$CM_BUILD_DIR/patches/ci_26c91/SHA256SUMS")
+          SHA_0002=$(awk '$2=="patches/ci_26c91/0002-unixnu-add-macos-27.3.1-26C91-os-profile.patch"{print $1}' "$CM_BUILD_DIR/patches/ci_26c91/SHA256SUMS")
+          SHA_0003=$(awk '$2=="patches/ci_26c91/0003-qcabluetooth-add-macos-27.3.1-26C91-bluetoothd.patch"{print $1}' "$CM_BUILD_DIR/patches/ci_26c91/SHA256SUMS")
+
+          apply_pinned_patch "$CM_BUILD_DIR/drivers/ShengUfs" "$CM_BUILD_DIR/patches/dualboot-shengufs-unixnu.patch" "$SHA_UFS"
+          apply_pinned_patch "$CM_BUILD_DIR/drivers/QcaBluetooth" "$CM_BUILD_DIR/patches/ci_26c91/0003-qcabluetooth-add-macos-27.3.1-26C91-bluetoothd.patch" "$SHA_0003"
+
+          python3 - configs/companion-pins.toml > /tmp/pins.sh <<'PY'
+          import re, shlex, sys
+          from pathlib import Path
+          text = Path(sys.argv[1]).read_text(encoding='utf-8')
+          pins = {}
+          try:
+              import tomllib
+              data = tomllib.loads(text)
+              for key in ('unixnu', 'nativemetal', 'uefi'):
+                  pins[key] = data['companion'][key]['commit']
+          except ModuleNotFoundError:
+              sec = None
+              for raw in text.splitlines():
+                  line = raw.split('#', 1)[0].strip()
+                  if not line:
+                      continue
+                  m = re.match(r'^\[companion\.([a-z0-9_]+)\]$', line)
+                  if m:
+                      sec = m.group(1)
+                      continue
+                  m = re.match(r'^commit\s*=\s*"([0-9a-fA-F]{40})"$', line)
+                  if sec and m:
+                      pins[sec] = m.group(1)
+          for key in ('unixnu', 'nativemetal', 'uefi'):
+              sha = pins.get(key, '')
+              if not re.fullmatch(r'[0-9a-f]{40}', sha):
+                  raise SystemExit(f'Invalid or missing 40-hex commit for companion.{key}: {sha!r}')
+              print(f'PIN_{key.upper()}={shlex.quote(sha)}')
+          PY
+          cat /tmp/pins.sh
+          . /tmp/pins.sh
+
+          sync_repo() {
+            local url="$1" dir="$2" ref="$3" sub="$4"
+            if [ -d "$dir/.git" ]; then
+              if ! git -C "$dir" fetch --depth=1 origin "$ref"; then
+                git -C "$dir" fetch origin
+              fi
+              git -C "$dir" checkout --force "$ref"
+            else
+              rm -rf "$dir"
+              git clone --filter=blob:none "$url" "$dir"
+              git -C "$dir" checkout --force "$ref"
+            fi
+            if [ "$sub" = "1" ]; then
+              git -C "$dir" submodule update --init --recursive
+            fi
+          }
+          if [ -d "$CM_BUILD_DIR/UniXNU/out" ]; then
+            rm -rf /tmp/cm_preserve_unixnu_out
+            mv "$CM_BUILD_DIR/UniXNU/out" /tmp/cm_preserve_unixnu_out
+          fi
+          if [ -d "$CM_BUILD_DIR/NativeMetal/target" ]; then
+            rm -rf /tmp/cm_preserve_nm_target
+            mv "$CM_BUILD_DIR/NativeMetal/target" /tmp/cm_preserve_nm_target
+          fi
+
+          sync_repo "https://github.com/UniXNU/UniXNU.git" "$CM_BUILD_DIR/UniXNU" "$PIN_UNIXNU" 1
+          sync_repo "https://github.com/UniXNU/NativeMetal.git" "$CM_BUILD_DIR/NativeMetal" "$PIN_NATIVEMETAL" 0
+          sync_repo "https://github.com/UniXNU/uefi-sheng.git" "$CM_BUILD_DIR/uefi-sheng" "$PIN_UEFI" 0
+
+          if [ -d /tmp/cm_preserve_unixnu_out ]; then
+            rm -rf "$CM_BUILD_DIR/UniXNU/out"
+            mv /tmp/cm_preserve_unixnu_out "$CM_BUILD_DIR/UniXNU/out"
+          fi
+          if [ -d /tmp/cm_preserve_nm_target ]; then
+            rm -rf "$CM_BUILD_DIR/NativeMetal/target"
+            mv /tmp/cm_preserve_nm_target "$CM_BUILD_DIR/NativeMetal/target"
+          fi
+
+          # Assert exact v1.1.2 companion & submodule commits
+          GOT_UNIXNU=$(git -C "$CM_BUILD_DIR/UniXNU" rev-parse HEAD)
+          GOT_NM=$(git -C "$CM_BUILD_DIR/UniXNU/drivers/NativeMetal" rev-parse HEAD)
+          GOT_QI=$(git -C "$CM_BUILD_DIR/drivers/QcomIris" rev-parse HEAD)
+          echo "Resolved UniXNU=$GOT_UNIXNU NativeMetal=$GOT_NM QcomIris=$GOT_QI"
+          if [ "$GOT_UNIXNU" != "$PIN_UNIXNU" ]; then echo "FATAL: UniXNU SHA mismatch" >&2; exit 1; fi
+          if [ "$GOT_NM" != "$PIN_NATIVEMETAL" ]; then echo "FATAL: UniXNU/drivers/NativeMetal SHA mismatch ($GOT_NM != $PIN_NATIVEMETAL)" >&2; exit 1; fi
+          if [ "${GOT_QI:0:8}" != "3944d594" ]; then echo "FATAL: expected v1.1.2 QcomIris 3944d594, got $GOT_QI" >&2; exit 1; fi
+
+          apply_pinned_patch "$CM_BUILD_DIR/UniXNU" "$CM_BUILD_DIR/patches/ci_26c91/0002-unixnu-add-macos-27.3.1-26C91-os-profile.patch" "$SHA_0002"
+          apply_pinned_patch "$CM_BUILD_DIR/UniXNU/kits/XnuPrelink" "$CM_BUILD_DIR/patches/ci_26c91/0001-xnuprelink-add-26C91-fileset-symbols.patch" "$SHA_0001"
+
+          # Force clean rebuild of NativeMetal v2 so #155 (2ff51c48) is compiled fresh
+          rm -rf "$CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3.1-26C91/sheng_macos/tree/build/native-metal" \
+                 "$CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3.1-26C91/sheng_macos/tree/build/native-metal-v2-work" \
+                 "$CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3.1-26C91/sheng_macos/tree/build/native-metal-plugin-macos27"
+
+      - name: Select Xcode and install build tools
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          XCODE_DEV=""
+          for cand in /Applications/Xcode-26.6.app /Applications/Xcode_26.6.app; do
+            if [ -d "$cand/Contents/Developer" ]; then
+              XCODE_DEV="$cand/Contents/Developer"
+              break
+            fi
+          done
+          if [ -z "$XCODE_DEV" ]; then
+            LATEST_26=$(ls -d /Applications/Xcode[-_]26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          if [ -z "$XCODE_DEV" ]; then echo "No usable Xcode found" >&2; exit 1; fi
+          export DEVELOPER_DIR="$XCODE_DEV"
+          echo "export DEVELOPER_DIR='$XCODE_DEV'" >> "$CM_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf unifdef openssl@3 zstd glslang python@3.14
+
+          IPSW_VERSION="3.1.763"
+          mkdir -p "$HOME/.local/bin" /tmp/ipsw-dl
+          curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors \
+            "https://github.com/blacktop/ipsw/releases/download/v${IPSW_VERSION}/ipsw_${IPSW_VERSION}_macOS_arm64.tar.gz" \
+            -o /tmp/ipsw.tar.gz
+          tar -xzf /tmp/ipsw.tar.gz -C /tmp/ipsw-dl
+          IPSW_BIN="$(find /tmp/ipsw-dl -type f -name ipsw | head -n 1)"
+          if [ -z "$IPSW_BIN" ]; then echo "ipsw binary not found" >&2; exit 1; fi
+          install -m 0755 "$IPSW_BIN" "$HOME/.local/bin/ipsw"
+          "$HOME/.local/bin/ipsw" version
+
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          TOOLCHAIN_DIR="$CM_BUILD_DIR/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "export CLANG_BIN='$TOOLCHAIN_DIR/'" >> "$CM_ENV"
+          echo "export NATIVE_METAL_DIR='$CM_BUILD_DIR/NativeMetal'" >> "$CM_ENV"
+          echo "export UNIXNU_NATIVEMETAL_DIR='$CM_BUILD_DIR/NativeMetal'" >> "$CM_ENV"
+
+          RUST_CHANNEL="stable"
+          TC_FILE="$CM_BUILD_DIR/NativeMetal/rust-toolchain.toml"
+          if [ -f "$TC_FILE" ]; then
+            PARSED=$(/opt/homebrew/opt/python@3.14/bin/python3 - "$TC_FILE" <<'PY'
+          import tomllib, sys
+          from pathlib import Path
+          tc = tomllib.loads(Path(sys.argv[1]).read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal \
+            --default-toolchain "$RUST_CHANNEL" --component rust-src
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo --version
+          rustc --version
+          rustup component list --installed | grep -q '^rust-src'
+
+      - name: Verify 26C5035r non-regression & prepare macOS 27.3.1 (26C91) on v1.1.2
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          export UNIXNU_ROOT="$CM_BUILD_DIR/UniXNU"
+          export UNIXNU_UNIQUE_CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID:-00000001}"
+          export UNIXNU_LAB_PASSWORD="${UNIXNU_LAB_PASSWORD:-password}"
+          cd "$CM_BUILD_DIR/UniXNU"
+
+          echo "=== Non-regression check: macos-27 MUST still resolve to macos-27.3-26C5035r on v1.1.2 ==="
+          ./unixnu defconfig sheng_macos_defconfig -D "$CM_BUILD_DIR" --os macos-27
+          ./unixnu status --json -D "$CM_BUILD_DIR" --os macos-27 > "$CM_BUILD_DIR/artifacts/status_26C5035r_v112.json"
+          python3 - "$CM_BUILD_DIR/artifacts/status_26C5035r_v112.json" <<'PY'
+          import json, pathlib, sys
+          d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
+          assert d.get('os_profile') == 'macos-27.3-26C5035r', d.get('os_profile')
+          print('26C5035r non-regression status OK:', d['os_profile'], 'patches=', len(d.get('patches', [])))
+          PY
+
+          echo "=== Configure & fetch independent macos-27.3.1-26C91 profile on v1.1.2 ==="
+          ./unixnu defconfig sheng_macos_defconfig -D "$CM_BUILD_DIR" --os macos-27.3.1-26C91
+          ./unixnu status --json -D "$CM_BUILD_DIR" --os macos-27.3.1-26C91 > "$CM_BUILD_DIR/artifacts/status_26C91_v112.json"
+          ./unixnu fetch --os macos-27.3.1-26C91
+
+          python3 - "$CM_BUILD_DIR" "$UNIXNU_DATA_VOLUME_UUID" "$UNIXNU_LAB_PASSWORD" <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          device = Path(sys.argv[1]).resolve()
+          pinned_uuid = sys.argv[2].strip().upper()
+          password = sys.argv[3]
+          root = device / 'UniXNU'
+          sys.path.insert(0, str(root / 'scripts'))
+          from unixnu.cli import parser as cli_parser, prepare
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.runtime import seed_uuid
+          ctx = Context(cli_parser().parse_args(['build', 'kernel', '-D', str(device), '--os', 'macos-27.3.1-26C91']))
+          prepare(ctx, ['kernel'])
+          runtime = ctx.work / 'runtime'
+          runtime.mkdir(parents=True, exist_ok=True)
+          seed = runtime / 'data.dbr'
+          if seed.is_file():
+              cur = seed_uuid(ctx.tree, seed)
+              if cur == pinned_uuid:
+                  print(f'Reusing cached 26C91 data.dbr with exact UUID {cur}')
+                  raise SystemExit(0)
+              seed.unlink()
+          os_img = Ipsw(ctx).disk_image('OS')
+          subprocess.run([
+              'sudo', sys.executable, str(root / 'scripts/make-macos-data-seed.py'),
+              str(os_img), str(seed),
+              '--gib', str(ctx.board['payload']['runtime']['data_gib']),
+              '--skip-setup', '--user-stdin', '--auto-login',
+              '--volume-uuid', pinned_uuid,
+          ], input=json.dumps({'name': 'unixnu', 'password': password}).encode(), check=True)
+          subprocess.run(['sudo', 'chown', str(os.getuid()), str(seed)], check=True)
+          got = seed_uuid(ctx.tree, seed)
+          assert got == pinned_uuid, f'Expected {pinned_uuid}, got {got}'
+          print(f'Created 26C91 data.dbr with exact pinned UUID {got}')
+          PY
+
+          python3 "$CM_BUILD_DIR/scripts/prepare-macos-install.py" --os macos-27.3.1-26C91
+
+      - name: Build 12GB v1.1.2 macOS 27.3.1 (26C91) boot image
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          export UNIXNU_ROOT="$CM_BUILD_DIR/UniXNU"
+          export UNIXNU_UNIQUE_CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID:-00000001}"
+          export UNIXNU_LAB_PASSWORD="${UNIXNU_LAB_PASSWORD:-password}"
+          cd "$CM_BUILD_DIR"
+          ./scripts/package.sh \
+            --os macos-27.3.1-26C91 \
+            --page-size 16k \
+            --ram 12gb \
+            --gpu-backend native \
+            --unixnu "$CM_BUILD_DIR/UniXNU" \
+            --uefi "$CM_BUILD_DIR/uefi-sheng"
+
+      - name: Verify v1.1.2 26C91 artifacts, #155 binary markers, QcomIris 3944d594 & stage outputs
+        script: |
+          set -euo pipefail
+          WORK_DIR="$CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3.1-26C91/sheng_macos"
+          mkdir -p "$CM_BUILD_DIR/artifacts"
+          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/package.manifest.json" "$CM_BUILD_DIR/artifacts/"
+          if [ -f "$WORK_DIR/runtime/data.dbr" ]; then
+            cp "$WORK_DIR/runtime/data.dbr" "$CM_BUILD_DIR/artifacts/"
+          fi
+          if [ -d "$WORK_DIR/policies" ]; then
+            cp -R "$WORK_DIR/policies" "$CM_BUILD_DIR/artifacts/policies_26C91"
+          fi
+          python3 - "$CM_BUILD_DIR/artifacts" "$WORK_DIR" "$UNIXNU_DATA_VOLUME_UUID" <<'PY'
+          import hashlib, json, pathlib, sys, zlib
+          art = pathlib.Path(sys.argv[1])
+          work = pathlib.Path(sys.argv[2])
+          expected_uuid = sys.argv[3].strip().upper()
+          m = json.loads((art / 'package.manifest.json').read_text(encoding='utf-8'))
+          revs = m.get('revisions', {})
+          nm_sha = revs.get('driver:NativeMetal', '')
+          qi_sha = revs.get('driver:QcomIris', '')
+          u_sha  = revs.get('package:main', '')
+          assert m.get('os_profile') == 'macos-27.3.1-26C91', m.get('os_profile')
+          assert u_sha.startswith('114d5fa7'), f'Unexpected package:main {u_sha}'
+          assert nm_sha.startswith('2ff51c48'), f'Unexpected driver:NativeMetal {nm_sha}'
+          assert qi_sha.startswith('3944d594'), f'Unexpected driver:QcomIris {qi_sha}'
+          uuid = m.get('runtime', {}).get('data_volume_uuid')
+          assert uuid == expected_uuid, f'UUID mismatch: {uuid} != {expected_uuid}'
+
+          # Verify NativeMetal #155 env override strings are genuinely compiled into NativeAdrenoMetal binary inside payload.img
+          pdata = (art / 'payload.img').read_bytes()
+          idx = pdata.find(b'NGPUADD2')
+          assert idx >= 0, 'Missing NGPUADD2 in payload.img'
+          ga = pdata[idx:]
+          pos, hits_uche, hits_fc = 0, 0, 0
+          while True:
+              i = ga.find(b'\x78\xda', pos)
+              if i < 0:
+                  break
+              try:
+                  dec = zlib.decompress(ga[i:])
+                  hits_uche += dec.count(b'NATIVE_METAL_DISABLE_CS_TEX_UCHE')
+                  hits_fc   += dec.count(b'NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC')
+              except Exception:
+                  pass
+              pos = i + 2
+          assert hits_uche > 0 and hits_fc > 0, f'Missing #155 binary markers: uche={hits_uche} fc={hits_fc}'
+
+          nm_bin = work / 'tree/build/native-metal-plugin-macos27/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal'
+          nm_bin_sha = hashlib.sha256(nm_bin.read_bytes()).hexdigest() if nm_bin.is_file() else 'missing'
+          lines = [
+              f"os_profile={m.get('os_profile')}",
+              f"package:main={u_sha}",
+              f"driver:NativeMetal={nm_sha}",
+              f"driver:QcomIris={qi_sha}",
+              f"data_volume_uuid={uuid}",
+              f"NativeMetal_#155_CS_TEX_UCHE_hits={hits_uche}",
+              f"NativeMetal_#155_FAST_CLEAR_SYNC_hits={hits_fc}",
+              f"NativeAdrenoMetal_sha256={nm_bin_sha}",
+          ]
+          for name in ('boot-12gb.img', 'payload.img', 'data.dbr'):
+              p = art / name
+              if p.exists():
+                  lines.append(f"{name}={p.stat().st_size} B sha256={hashlib.sha256(p.read_bytes()).hexdigest()}")
+          text = '\n'.join(lines) + '\n'
+          print(text)
+          (art / 'v112_26c91_provenance_audit.txt').write_text(text, encoding='utf-8')
+          PY
+          ls -lh "$CM_BUILD_DIR/artifacts"
+    artifacts:
+      - artifacts/**
+      - UniXNU/out/sheng/*/*/logs/*.log
+      - UniXNU/out/sheng/*/*/tree/build/native-metal/*.log
