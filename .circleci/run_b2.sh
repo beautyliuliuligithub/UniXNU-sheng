@@ -58,17 +58,25 @@ step_setup() {
   export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
   export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
   MISSING_PKGS=()
-  for pkg in dtc llvm lld cmake mtools ninja bison pkgconf unifdef openssl@3 zstd glslang python@3.14; do
+  for pkg in dtc llvm lld cmake mtools ninja bison pkgconf unifdef openssl@3 zstd glslang; do
     if brew list --formula "$pkg" >/dev/null 2>&1; then
       echo "brew: $pkg already installed"
     else
       MISSING_PKGS+=("$pkg")
     fi
   done
+  # Only install python@3.14 if existing python3 lacks >=3.11 / tomllib (avoids ca-certificates relink conflict)
+  if ! python3 -c 'import sys, tomllib; assert sys.version_info >= (3, 11)' >/dev/null 2>&1; then
+    brew unlink ca-certificates >/dev/null 2>&1 || true
+    MISSING_PKGS+=(python@3.14)
+  else
+    echo "python3 already >=3.11 with tomllib: $(command -v python3) ($(python3 --version))"
+  fi
   if [ ${#MISSING_PKGS[@]} -gt 0 ]; then
     echo "brew: installing ${MISSING_PKGS[*]}"
     brew install "${MISSING_PKGS[@]}"
   fi
+  brew link --overwrite ca-certificates >/dev/null 2>&1 || true
 
   echo "=== Install ipsw 3.1.763 (macOS arm64) ==="
   IPSW_VERSION="3.1.763"
