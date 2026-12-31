@@ -54,9 +54,21 @@ step_setup() {
   [ "$GOT_IRIS" = "3944d594347d39c4723e6fb41ac37018483e13e5" ] || { echo "FATAL: QcomIris SHA mismatch" >&2; exit 1; }
   [ "$GOT_UEFI" = "$PIN_UEFI" ] || { echo "FATAL: uefi-sheng SHA mismatch" >&2; exit 1; }
 
-  echo "=== Install Homebrew build tools ==="
+  echo "=== Install missing Homebrew build tools (without downgrading preinstalled formulas) ==="
   export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
-  brew install dtc llvm lld cmake mtools ninja bison pkgconf unifdef openssl@3 zstd glslang python@3.14
+  export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+  MISSING_PKGS=()
+  for pkg in dtc llvm lld cmake mtools ninja bison pkgconf unifdef openssl@3 zstd glslang python@3.14; do
+    if brew list --formula "$pkg" >/dev/null 2>&1; then
+      echo "brew: $pkg already installed"
+    else
+      MISSING_PKGS+=("$pkg")
+    fi
+  done
+  if [ ${#MISSING_PKGS[@]} -gt 0 ]; then
+    echo "brew: installing ${MISSING_PKGS[*]}"
+    brew install "${MISSING_PKGS[@]}"
+  fi
 
   echo "=== Install ipsw 3.1.763 (macOS arm64) ==="
   IPSW_VERSION="3.1.763"
@@ -104,7 +116,7 @@ PY
   rustup component list --installed | grep -q '^rust-src'
 
   cat >> "$BASH_ENV" <<EOF
-export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/opt/homebrew/sbin:\$HOME/.cargo/bin:\$HOME/.local/bin:/usr/local/bin:\$PATH"
+export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/unifdef/bin:/opt/homebrew/bin:/opt/homebrew/sbin:\$HOME/.cargo/bin:\$HOME/.local/bin:/usr/local/bin:\$PATH"
 export CLANG_BIN="$TOOLCHAIN_DIR/"
 export CARGO_TARGET_DIR="$REPO_DIR/NativeMetal/target"
 export NATIVE_METAL_DIR="$REPO_DIR/UniXNU/drivers/NativeMetal"
