@@ -37,6 +37,8 @@ typedef struct {
     unsigned display_wake_mode; /* Tri-state policy: 0=off, 1=desktop-only (!active_gpu_render), 2=always */
     bool allow_boost;           /* Enable touch & wake boosts (false in LowPower / PanelOff) */
     bool cpuss_thermal_cap;     /* Legacy rollback: apply CPUSS thermal_level 1/2 caps (default false) */
+    bool submit_wake;           /* Interrupt idle-at-floor sleep immediately on first GPU submit (default true) */
+    unsigned wake_level;        /* Idle->active one-shot wake OPP: 0=legacy max(cur*2,578MHz), 1=no boost, 2..8=OPP */
     int32_t max_mc;             /* GPU cooldown threshold (millidegrees C), default 95000 (95 C) */
     int32_t hyst_mc;            /* Thermal ramp band below max_mc (millidegrees C), default 5000 (5 C -> 90..95 C) */
     unsigned thermal_floor;     /* Lowest OPP thermal cooldown may drop to [1..floor] */
@@ -110,6 +112,8 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_make_config(
     cfg.display_wake_mode = display_wake ? SHENG_GPU_DISPLAY_WAKE_ALWAYS : SHENG_GPU_DISPLAY_WAKE_OFF;
     cfg.allow_boost = true;
     cfg.cpuss_thermal_cap = false;
+    cfg.submit_wake = true;
+    cfg.wake_level = 0u;
     cfg.max_mc = (int32_t)max_c * 1000;
     cfg.hyst_mc = (int32_t)hyst_c * 1000;
     cfg.thermal_floor = floor;
@@ -128,6 +132,19 @@ static inline void sheng_gpu_dcvs_set_cpuss_thermal_cap(ShengGpuDcvsConfig *cfg,
 {
     if (!cfg) return;
     cfg->cpuss_thermal_cap = enabled;
+}
+
+static inline void sheng_gpu_dcvs_set_submit_wake(ShengGpuDcvsConfig *cfg, bool enabled)
+{
+    if (!cfg) return;
+    cfg->submit_wake = enabled;
+}
+
+static inline void sheng_gpu_dcvs_set_wake_level(ShengGpuDcvsConfig *cfg, unsigned level)
+{
+    if (!cfg) return;
+    if (level > (unsigned)SHENG_GPU_TOP) level = (unsigned)SHENG_GPU_TOP;
+    cfg->wake_level = level;
 }
 
 /* Compute runtime effective DCVS config from boot defaults, power mode, panel-off state,
@@ -159,6 +176,7 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config_ex(
         if (cfg.active_floor > 3u) cfg.active_floor = 3u;
         if (cfg.max_level > 5u) cfg.max_level = 5u;
         cfg.display_wake = false;
+        cfg.submit_wake = false;
         cfg.allow_boost = false;
         if (cfg.idle_ns > 200000000ull) cfg.idle_ns = 200000000ull;
     }
@@ -168,6 +186,7 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config_ex(
         cfg.active_floor = 1u;
         if (cfg.max_level > 3u) cfg.max_level = 3u;
         cfg.display_wake = false;
+        cfg.submit_wake = false;
         cfg.allow_boost = false;
         cfg.idle_ns = 80000000ull;
     }
@@ -177,6 +196,7 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config_ex(
         if (thermal_level >= 3u) {
             cfg.floor = 1u;
             cfg.active_floor = 1u;
+            cfg.submit_wake = false;
             if (thermal_level == 3u) {
                 if (cfg.max_level > 2u) cfg.max_level = 2u;
             } else {
@@ -240,9 +260,27 @@ static inline unsigned sheng_gpu_dcvs_poll_ms(bool panel_off, bool idle_at_floor
 
 static inline bool sheng_gpu_dcvs_eligible(const ShengGpuDcvsConfig *cfg, bool cooling, int32_t gpu_mc, unsigned cur)
 {
-    const unsigned top = (cfg->max_level >= 1u && cfg->max_level <= SHENG_GPU_TOP) ? cfg->max_level : SHENG_GPU_TOP;
+    const unsigned top = (cfg->max_level >= 1u && cfg->max_level <= (unsigned)SHENG_GPU_TOP)
+        ? cfg->max_level : (unsigned)SHENG_GPU_TOP;
     const int32_t resume_mc = cfg->max_mc - cfg->hyst_mc;
     return cfg->display_wake && !cooling && (gpu_mc == SHENG_GPU_THERMAL_NONE || gpu_mc < resume_mc) && cur < top;
+}
+
+/* Interruptible idle-at-floor wait on first GPU submit: decoupled from display_wake / active_gpu_render,
+ * still strictly gated by panel_off, thermal cooldown/resume headroom, and cur < top. */
+static inline bool sheng_gpu_dcvs_submit_wake_eligible(
+    const ShengGpuDcvsConfig *cfg,
+    bool panel_off,
+    bool cooling,
+    int32_t gpu_mc,
+    unsigned cur,
+    bool idle_at_floor)
+{
+    const unsigned top = (cfg->max_level >= 1u && cfg->max_level <= (unsigned)SHENG_GPU_TOP)
+        ? cfg->max_level : (unsigned)SHENG_GPU_TOP;
+    const int32_t resume_mc = cfg->max_mc - cfg->hyst_mc;
+    return cfg->submit_wake && !panel_off && idle_at_floor && !cooling &&
+           (gpu_mc == SHENG_GPU_THERMAL_NONE || gpu_mc < resume_mc) && cur < top;
 }
 
 static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
@@ -251,7 +289,8 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
     ShengGpuDcvsState *st)
 {
     ShengGpuDcvsDecision out = {in->cur, 0u, false, false, false, false};
-    const unsigned top = (cfg->max_level >= 1u && cfg->max_level <= SHENG_GPU_TOP) ? cfg->max_level : SHENG_GPU_TOP;
+    const unsigned top = (cfg->max_level >= 1u && cfg->max_level <= (unsigned)SHENG_GPU_TOP)
+        ? cfg->max_level : (unsigned)SHENG_GPU_TOP;
     const unsigned tfloor = (cfg->thermal_floor >= 1u && cfg->thermal_floor <= cfg->floor) ? cfg->thermal_floor : cfg->floor;
     const bool display_bound = cfg->display_wake && in->active && in->disp_age_ns <= cfg->display_bound_ns;
 
@@ -288,9 +327,15 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
     if (cfg->allow_boost && in->touch_active) {
         out.want = top;
         out.reason = 5u;
-    } else if (cfg->allow_boost && in->wake_active) {
-        const uint64_t wake_mhz = (uint64_t)sheng_gpu_mhz[in->cur] * 2ull > 578ull ? (uint64_t)sheng_gpu_mhz[in->cur] * 2ull : 578ull;
-        unsigned wake = sheng_gpu_level_for(wake_mhz);
+    } else if (cfg->allow_boost && in->wake_active && cfg->wake_level != 1u) {
+        unsigned wake;
+        if (cfg->wake_level >= 2u && cfg->wake_level <= (unsigned)SHENG_GPU_TOP) {
+            wake = cfg->wake_level;
+        } else {
+            const uint64_t wake_mhz = (uint64_t)sheng_gpu_mhz[in->cur] * 2ull > 578ull
+                ? (uint64_t)sheng_gpu_mhz[in->cur] * 2ull : 578ull;
+            wake = sheng_gpu_level_for(wake_mhz);
+        }
         if (wake > top) wake = top;
         if (out.want < wake) {
             out.want = wake;

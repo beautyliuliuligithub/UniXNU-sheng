@@ -281,6 +281,7 @@ COMMON = [
     "-std=c++17",
     "-O2",
     "-g",
+    "-pthread",
     "-Wall",
     "-Wextra",
     "-Werror",

@@ -1374,6 +1374,7 @@ extern volatile uint32_t native_adreno_maint_scoped __attribute__((weak_import))
 extern volatile uint32_t native_adreno_impw_seed_skip __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs_extra[5] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_dcvs_submit_extra[3] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
@@ -1593,11 +1594,13 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
   }
   if (&native_gpu_dcvs && native_gpu_dcvs[0]) {
     static const char f_dcvs[] BL_DC_STR =
-      "[gpu dcvs] level=%u changes=%u failed=%u busy=%u%% touch=%u wake=%u disp_hint=%u disp_wake=%u disp_boost=%u therm_cap=%u cool=%u\n";
+      "[gpu dcvs] level=%u changes=%u failed=%u busy=%u%% touch=%u wake=%u disp_hint=%u disp_wake=%u disp_boost=%u therm_cap=%u cool=%u sub_hint=%u sub_wake=%u sub_us=%u\n";
     const volatile uint32_t *ex = &native_gpu_dcvs_extra ? native_gpu_dcvs_extra : NULL;
+    const volatile uint32_t *sx = &native_gpu_dcvs_submit_extra ? native_gpu_dcvs_submit_extra : NULL;
     DD_PUT(f_dcvs, native_gpu_dcvs[1], native_gpu_dcvs[2], native_gpu_dcvs[3], native_gpu_dcvs[4],
            native_gpu_dcvs[13], native_gpu_dcvs[14],
-           ex ? ex[0] : 0u, ex ? ex[1] : 0u, ex ? ex[2] : 0u, ex ? ex[3] : 0u, ex ? ex[4] : 0u);
+           ex ? ex[0] : 0u, ex ? ex[1] : 0u, ex ? ex[2] : 0u, ex ? ex[3] : 0u, ex ? ex[4] : 0u,
+           sx ? sx[0] : 0u, sx ? sx[1] : 0u, sx ? sx[2] : 0u);
   }
   if (&native_gpu_llcc) {
     static const char f_llcc[] BL_DC_STR =
