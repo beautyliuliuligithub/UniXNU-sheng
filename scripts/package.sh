@@ -325,7 +325,12 @@ if [ -f "$DEVICE/patches/b2_overlay/qcomdwc3_sleep_v5.patch" ] && [ -f "$DEVICE/
     python3 "$DEVICE/scripts/check-swap-diag-host.py" --unixnu "$ROOT"
     python3 "$DEVICE/scripts/check-gpu-dcvs-policy-host.py"
     python3 "$DEVICE/scripts/check-cpufreq-snapshot-host.py"
-    python3 "$DEVICE/scripts/check-sheng-dpu9-frontend-host.py" --gop "$ROOT/drivers/GopFramebuffer"
+    _sm_kit="$ROOT/out/sheng/$OS_PROFILE/sheng_macos/tree/kits/Sm8550Platform"
+    if [ -d "$_sm_kit" ]; then
+      python3 "$DEVICE/scripts/check-sheng-dpu9-frontend-host.py" --gop "$ROOT/drivers/GopFramebuffer" --kit "$_sm_kit"
+    else
+      python3 "$DEVICE/scripts/check-sheng-dpu9-frontend-host.py" --gop "$ROOT/drivers/GopFramebuffer" --frontend-only
+    fi
   fi
 fi
 
