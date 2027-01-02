@@ -18,7 +18,7 @@ struct ShengGpuDcvsWakeState {
 
 static inline void sheng_gpu_wake_note_display_wait(
     ShengGpuDcvsWakeState *s,
-    volatile uint32_t extra[5])
+    volatile uint32_t *extra)
 {
     if (!s) return;
     const uint64_t now = mach_absolute_time();
@@ -36,7 +36,7 @@ static inline void sheng_gpu_wake_note_display_wait(
 
 static inline void sheng_gpu_wake_note_submit(
     ShengGpuDcvsWakeState *s,
-    volatile uint32_t submit_extra[3])
+    volatile uint32_t *submit_extra)
 {
     if (!s) return;
     // Full barrier BEFORE reading submit_armed so the caller's submit_count++ in
@@ -72,8 +72,8 @@ static inline bool sheng_gpu_wait_for_demand(
     uint32_t armedSubmits,
     uint32_t (*readSubmits)(void),
     const volatile uint32_t *sleepingFlag,
-    volatile uint32_t extra[5],
-    volatile uint32_t submit_extra[3])
+    volatile uint32_t *extra,
+    volatile uint32_t *submit_extra)
 {
     const bool useDisp = s != nullptr && displayEligible && __atomic_load_n(&s->display_wake, __ATOMIC_RELAXED);
     const bool useSubmit = s != nullptr && submitEligible && __atomic_load_n(&s->submit_wake, __ATOMIC_RELAXED);
