@@ -1375,6 +1375,7 @@ extern volatile uint32_t native_adreno_impw_seed_skip __attribute__((weak_import
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs_extra[5] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs_submit_extra[3] __attribute__((weak_import));
+extern volatile uint32_t native_cpufreq_hid_wakes[3] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
@@ -1601,6 +1602,11 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
            native_gpu_dcvs[13], native_gpu_dcvs[14],
            ex ? ex[0] : 0u, ex ? ex[1] : 0u, ex ? ex[2] : 0u, ex ? ex[3] : 0u, ex ? ex[4] : 0u,
            sx ? sx[0] : 0u, sx ? sx[1] : 0u, sx ? sx[2] : 0u);
+  }
+  if (&native_cpufreq_hid_wakes) {
+    static const char f_cpu_hid[] BL_DC_STR =
+      "[cpu hid wake] hints=%u wakes=%u last_us=%u\n";
+    DD_PUT(f_cpu_hid, native_cpufreq_hid_wakes[0], native_cpufreq_hid_wakes[1], native_cpufreq_hid_wakes[2]);
   }
   if (&native_gpu_llcc) {
     static const char f_llcc[] BL_DC_STR =

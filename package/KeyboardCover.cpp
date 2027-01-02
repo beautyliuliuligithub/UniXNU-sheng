@@ -138,6 +138,7 @@ void *volatile gOutputContext;
 
 // [0] devices started, [1] input reports, [2] failed input reports, [3] output reports, [4] feature reads, [5] last failure
 extern "C" {volatile int32_t native_keyboard_hid_stats[6];}
+extern "C" void sheng_cpufreq_note_hid(uint32_t is_touch) __attribute__((weak_import));
 // The controller's counters (KeyboardProbe.cpp: stage, interrupts, frames read, I2C failures and the rest).
 extern "C" volatile int32_t native_keyboard_stats[17];
 
@@ -161,7 +162,7 @@ class ShengTrackpadCover : public IOHIDDevice {
             ? self->handleReport(self->inputReport, kIOHIDReportTypeInput, 0) : kIOReturnNoSpace;
         self->reporting = false;
         if (result) {native_keyboard_hid_stats[2] = native_keyboard_hid_stats[2] + 1; native_keyboard_hid_stats[5] = result;}
-        else native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1;
+        else {native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1; if (&sheng_cpufreq_note_hid) sheng_cpufreq_note_hid(0u);}
         return result;
     }
 
@@ -299,7 +300,7 @@ class ShengKeyboardCover : public IOHIDDevice {
             ? self->handleReport(self->inputReport, kIOHIDReportTypeInput, 0) : kIOReturnNoSpace;
         self->reporting = false;
         if (result) {native_keyboard_hid_stats[2] = native_keyboard_hid_stats[2] + 1; native_keyboard_hid_stats[5] = result;}
-        else native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1;
+        else {native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1; if (&sheng_cpufreq_note_hid) sheng_cpufreq_note_hid(0u);}
         return result;
     }
 

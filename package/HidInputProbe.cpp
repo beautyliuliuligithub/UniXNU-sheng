@@ -211,8 +211,11 @@ static void hidTickleUserActivity(void) {
     }
 }
 #endif
+extern "C" void sheng_cpufreq_note_hid(uint32_t is_touch) __attribute__((weak_import));
+
 void native_hid_input_observed(unsigned event,int result) {
     if(event<8){native_hid_input_events[event]=native_hid_input_events[event]+1;native_hid_input_results[event]=result;}
+    if((event==4 || event==5 || event==6) && &sheng_cpufreq_note_hid)sheng_cpufreq_note_hid(event==6 ? 1u : 0u);
     if(event==6 && native_touch_report_ring) {
         const uint32_t n=native_touch_report_count;
         native_touch_report_ring[n&65535]=mach_absolute_time();

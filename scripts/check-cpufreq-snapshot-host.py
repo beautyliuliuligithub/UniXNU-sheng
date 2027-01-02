@@ -131,7 +131,7 @@ with tempfile.TemporaryDirectory(prefix='cpufreq-snapshot-host-') as temp:
     temp = Path(temp)
     fake = temp / 'fake'
     for header in ('IOKit/IOService.h', 'IOKit/IOLib.h', 'IOKit/IOMemoryDescriptor.h',
-                   'pexpert/pexpert.h', 'kern/thread.h', 'mach/mach_time.h'):
+                   'pexpert/pexpert.h', 'kern/sched_prim.h', 'kern/thread.h', 'mach/mach_time.h'):
         path = fake / header
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('#pragma once\n')
@@ -154,7 +154,8 @@ with tempfile.TemporaryDirectory(prefix='cpufreq-snapshot-host-') as temp:
                  'lut-full-preserved', 'boost-default-off', 'boost-thermal-gate', 'mem-bcm-completion',
                  'power-policy-lpm', 'panel-off-policy', 'thermal-derating', 'sleep-quiesce',
                  'ack-thermal-policy', 'e-headroom-policy', 'gold-shed-policy', 'desktop-framing-no-choke',
-                 'd0-hid-boost', 'game-knee-policy', 'bright-idle-l3', 'panel-off-park', 'bright-save-policy')
+                 'd0-hid-boost', 'game-knee-policy', 'bright-idle-l3', 'panel-off-park', 'bright-save-policy',
+                 'hid-wake-interrupt')
     for scenario in scenarios:
         run([str(exe), scenario])
 

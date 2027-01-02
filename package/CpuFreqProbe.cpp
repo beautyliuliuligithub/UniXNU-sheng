@@ -42,6 +42,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <string.h>
@@ -59,6 +60,9 @@ volatile uint32_t native_cpufreq_stage;
 volatile uint32_t native_cpufreq_gov[9];
 // Mode 4: touch boosts started since boot
 volatile uint32_t native_cpufreq_boosts;
+// Mode 4: event-driven idle HID wakeup telemetry ([0] hints, [1] early wakes, [2] last wake latency us)
+volatile uint32_t native_cpufreq_hid_wakes[3];
+void sheng_cpufreq_note_hid(uint32_t is_touch);
 // Mode 4: frame floors started, governor windows spent in one
 volatile uint32_t native_cpufreq_frame[2];
 // Mode 4, per domain: busy windows (busiest CPU >= 50 %), throttled ones among them, lowest domain state (MHz) in a throttled one
@@ -293,6 +297,9 @@ uint32_t gFloorKHz;
 uint32_t gEFloorKHz = 768000;
 unsigned gBoostMs, gFrameMs, gFramePct, gFramePctP, gFramePctPrime;
 bool gHidBoost = true;
+bool gHidWake = true;
+uint32_t gCpufreqHidArmed = 0;
+uint64_t gCpufreqHidPending = 0;
 bool gD0HidBoost = true;
 bool gGameKneeEnabled = true;
 bool gPanelOffSave = true;
@@ -902,6 +909,58 @@ void quiesceForSleep() {
         sched_perfcontrol_update_recommended_cores(SHENG_CPU_MASK_ALL);
         __atomic_store_n(&gAppliedRecMask, SHENG_CPU_MASK_ALL, __ATOMIC_RELEASE);
     }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gCpufreqHidArmed, __ATOMIC_SEQ_CST))
+        thread_wakeup(event_t(&gCpufreqHidArmed));
+}
+
+bool waitForGovernorTick(bool active, bool panelOff, uint8_t hidBoostMode, unsigned sleepMs,
+                         uint64_t lastT, uint32_t armedHid, uint32_t (*readHid)(void *), void *hidCtx) {
+    if (active || panelOff || hidBoostMode == SHENG_CPUFREQ_HID_NONE || gBoostMs == 0 ||
+        !__atomic_load_n(&gHidWake, __ATOMIC_RELAXED)) {
+        IOSleep(sleepMs);
+        return false;
+    }
+    uint64_t spanAbs = 0;
+    nanoseconds_to_absolutetime((uint64_t)sleepMs * 1000000ull, &spanAbs);
+    const uint64_t waitStart = mach_absolute_time();
+    const uint64_t deadline = waitStart + spanAbs;
+    if (assert_wait_deadline(event_t(&gCpufreqHidArmed), THREAD_UNINT, deadline) != THREAD_WAITING)
+        return false;
+    __atomic_store_n(&gCpufreqHidArmed, 1u, __ATOMIC_SEQ_CST);
+    bool early = true;
+    const bool sleepPending = &sheng_system_sleeping &&
+        __atomic_load_n(&sheng_system_sleeping, __ATOMIC_SEQ_CST) != 0;
+    if (sleepPending ||
+        __atomic_load_n(&gCpufreqHidPending, __ATOMIC_SEQ_CST) != 0 ||
+        (readHid != nullptr && readHid(hidCtx) != armedHid))
+        clear_wait(current_thread(), THREAD_AWAKENED);
+    else
+        early = (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED);
+    __atomic_store_n(&gCpufreqHidArmed, 0u, __ATOMIC_RELEASE);
+    if (!early || mach_absolute_time() >= deadline) return false;
+    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE))
+        return false;
+    // Preserve >= 2 ms minimum integration interval so per-core busy_pm stays well-conditioned.
+    uint64_t minAbs = 0;
+    nanoseconds_to_absolutetime(2000000ull, &minAbs);
+    const uint64_t now = mach_absolute_time();
+    if (now >= lastT && now - lastT < minAbs &&
+        assert_wait_deadline(event_t(&gCpufreqHidPending), THREAD_UNINT, lastT + minAbs) == THREAD_WAITING)
+        (void)thread_block(THREAD_CONTINUE_NULL);
+    __atomic_fetch_add(&native_cpufreq_hid_wakes[1], 1u, __ATOMIC_RELAXED);
+    const uint64_t hidTs = __atomic_load_n(&gCpufreqHidPending, __ATOMIC_ACQUIRE);
+    if (hidTs >= waitStart) {
+        const uint64_t wokeNow = mach_absolute_time();
+        if (wokeNow >= hidTs) {
+            uint64_t wakeNs = 0;
+            absolutetime_to_nanoseconds(wokeNow - hidTs, &wakeNs);
+            const uint64_t wakeUs = wakeNs / 1000ull;
+            __atomic_store_n(&native_cpufreq_hid_wakes[2],
+                             wakeUs > UINT32_MAX ? UINT32_MAX : (uint32_t)wakeUs, __ATOMIC_RELAXED);
+        }
+    }
+    return true;
 }
 
 void governorThread(void *, wait_result_t) {
@@ -1019,9 +1078,18 @@ void governorThread(void *, wait_result_t) {
             for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
         }
         const sheng_cpufreq_policy prePolicy = currentPolicy();
+        const bool prePanelOff = readPanelOff() != 0;
         const uint16_t idleSleepMs = (!active && brightQuiet && prePolicy.poll_idle_ms < 32u)
             ? 32u : prePolicy.poll_idle_ms;
-        IOSleep(active ? prePolicy.poll_active_ms : idleSleepMs);
+        auto readHidTrampoline = [](void *ctx) -> uint32_t {
+            return (*static_cast<decltype(hidActivity) *>(ctx))();
+        };
+        (void)waitForGovernorTick(active, prePanelOff, prePolicy.hid_boost_mode,
+                                  active ? prePolicy.poll_active_ms : idleSleepMs,
+                                  lastT, hidCount, readHidTrampoline, &hidActivity);
+        (void)__atomic_exchange_n(&gCpufreqHidPending, uint64_t(0), __ATOMIC_ACQ_REL);
+        if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE))
+            continue;
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -1614,6 +1682,23 @@ extern "C" int sheng_cpufreq_bright_save_control(int set, int value) {
     return 0;
 }
 
+extern "C" void sheng_cpufreq_note_hid(uint32_t is_touch) {
+    // Full barrier BEFORE loading gCpufreqHidArmed so the caller's HID counter
+    // increment cannot reorder past our check of gCpufreqHidArmed == 0 on ARM64.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&gCpufreqHidArmed, __ATOMIC_SEQ_CST)) return;
+    if (!is_touch && !__atomic_load_n(&gHidBoost, __ATOMIC_RELAXED)) return;
+    const uint64_t now = mach_absolute_time();
+    const uint64_t stamped = now ? now : 1ull;
+    uint64_t empty = 0;
+    if (__atomic_compare_exchange_n(&gCpufreqHidPending, &empty, stamped, false,
+            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+        __atomic_fetch_add(&native_cpufreq_hid_wakes[0], 1u, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&gCpufreqHidArmed, __ATOMIC_SEQ_CST))
+            thread_wakeup(event_t(&gCpufreqHidArmed));
+    }
+}
+
 extern "C" void sheng_cpufreq_probe(void) {
     unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
@@ -1623,7 +1708,11 @@ extern "C" void sheng_cpufreq_probe(void) {
     PE_parse_boot_argn("cpufreq-e-min", &eMinMHz, sizeof(eMinMHz));
     PE_parse_boot_argn("cpufreq-boost-ms", &boostMs, sizeof(boostMs));
     PE_parse_boot_argn("cpufreq-hid-boost", &hidBoost, sizeof(hidBoost));
-    gHidBoost = (hidBoost != 0);
+    __atomic_store_n(&gHidBoost, hidBoost != 0, __ATOMIC_RELEASE);
+    unsigned hidWake = 1;
+    static const char kArgHidWake[] CF_RO_CONST = "cpufreq-hid-wake";
+    PE_parse_boot_argn(kArgHidWake, &hidWake, sizeof(hidWake));
+    __atomic_store_n(&gHidWake, hidWake != 0, __ATOMIC_RELEASE);
     unsigned d0HidBoost = 1;
     static const char kArgD0HidBoost[] CF_RO_CONST = "cpufreq-d0-hid-boost";
     PE_parse_boot_argn(kArgD0HidBoost, &d0HidBoost, sizeof(d0HidBoost));

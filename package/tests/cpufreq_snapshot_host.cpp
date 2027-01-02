@@ -54,7 +54,12 @@ public:
 };
 using wait_result_t = int;
 using thread_t = void *;
+using event_t = void *;
+using thread_continue_t = void (*)(void *, wait_result_t);
 static constexpr int KERN_SUCCESS = 0, KERN_FAILURE = 1;
+static constexpr int THREAD_UNINT = 0;
+static constexpr wait_result_t THREAD_WAITING = -1, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1;
+static constexpr thread_continue_t THREAD_CONTINUE_NULL = nullptr;
 static constexpr unsigned kIOMapAnywhere = 1, kIOMapInhibitCache = 2;
 
 extern "C" int PE_parse_boot_argn(const char *, void *, int);
@@ -63,6 +68,11 @@ extern "C" void nanoseconds_to_absolutetime(uint64_t, uint64_t *);
 extern "C" uint64_t mach_absolute_time(void);
 extern "C" int kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *);
 extern "C" void thread_deallocate(thread_t);
+extern "C" thread_t current_thread(void);
+extern "C" wait_result_t assert_wait_deadline(event_t, int, uint64_t);
+extern "C" int clear_wait(thread_t, wait_result_t);
+extern "C" wait_result_t thread_block(thread_continue_t);
+extern "C" int thread_wakeup(event_t);
 extern "C" void IOSleep(unsigned);
 extern "C" void IODelay(unsigned);
 extern "C" IOLock *IOLockAlloc(void);
@@ -180,6 +190,18 @@ static int gAntiLmhBootArg = -1;
 static int gIdleL3SaveBootArg = -1;
 static int gPanelOffParkBootArg = -1;
 static int gBrightSaveBootArg = -1;
+static int gHidWakeBootArg = -1;
+static int gHidBoostBootArg = -1;
+static std::mutex gWaitMutex;
+static std::condition_variable gWaitCv;
+static event_t gWaitEvent = nullptr;
+static uint64_t gWaitDeadline = 0;
+static bool gWaitArmed = false;
+static bool gWaitWoken = false;
+static bool gWaitLiveBlocking = false;
+static bool gWaitInBlock = false;
+static size_t gWaitBlockCalls = 0, gWaitClearCalls = 0, gWaitWakeupCalls = 0;
+static std::function<bool(size_t step, uint64_t startAbs, uint64_t deadlineAbs, std::array<uint32_t, 8> busy)> gOnWaitBlock;
 
 static uint64_t gThermalSampleNsOverride = 0;
 static uint32_t gThermalPeriodMs = 100;
@@ -276,6 +298,18 @@ extern "C" int PE_parse_boot_argn(const char *name, void *out, int size) {
         std::memcpy(out, &v, sizeof v);
         return 1;
     }
+    if (std::strcmp(name, "cpufreq-hid-wake") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
+        if (gHidWakeBootArg < 0) return 0;
+        const uint32_t v = static_cast<uint32_t>(gHidWakeBootArg);
+        std::memcpy(out, &v, sizeof v);
+        return 1;
+    }
+    if (std::strcmp(name, "cpufreq-hid-boost") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
+        if (gHidBoostBootArg < 0) return 0;
+        const uint32_t v = static_cast<uint32_t>(gHidBoostBootArg);
+        std::memcpy(out, &v, sizeof v);
+        return 1;
+    }
     if (std::strcmp(name, "cpufreq-panel-off-park") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
         if (gPanelOffParkBootArg < 0) return 0;
         const uint32_t v = static_cast<uint32_t>(gPanelOffParkBootArg);
@@ -306,6 +340,92 @@ extern "C" int kernel_thread_start(void (*entry)(void *, wait_result_t), void *a
     return gFailThreadStart ? KERN_FAILURE : KERN_SUCCESS;
 }
 extern "C" void thread_deallocate(thread_t) { ++gThreadDeallocations; }
+extern "C" thread_t current_thread(void) { return reinterpret_cast<thread_t>(uintptr_t(1)); }
+extern "C" wait_result_t assert_wait_deadline(event_t event, int interruptible, uint64_t deadline) {
+    (void)interruptible;
+    std::lock_guard<std::mutex> guard(gWaitMutex);
+    gWaitEvent = event;
+    gWaitDeadline = deadline;
+    gWaitArmed = true;
+    gWaitWoken = false;
+    return THREAD_WAITING;
+}
+extern "C" int clear_wait(thread_t thread, wait_result_t result) {
+    (void)thread;
+    (void)result;
+    std::lock_guard<std::mutex> guard(gWaitMutex);
+    ++gWaitClearCalls;
+    gWaitArmed = false;
+    gWaitEvent = nullptr;
+    gWaitWoken = false;
+    return KERN_SUCCESS;
+}
+extern "C" int thread_wakeup(event_t event) {
+    std::lock_guard<std::mutex> guard(gWaitMutex);
+    ++gWaitWakeupCalls;
+    if (gWaitArmed && gWaitEvent == event) {
+        gWaitWoken = true;
+        gWaitCv.notify_all();
+    }
+    return KERN_SUCCESS;
+}
+extern "C" wait_result_t thread_block(thread_continue_t continuation) {
+    (void)continuation;
+    event_t ev = nullptr;
+    uint64_t deadline = 0;
+    {
+        std::unique_lock<std::mutex> guard(gWaitMutex);
+        ++gWaitBlockCalls;
+        ev = gWaitEvent;
+        deadline = gWaitDeadline;
+        if (gWaitLiveBlocking && ev == event_t(&gCpufreqHidArmed)) {
+            gWaitInBlock = true;
+            gWaitCv.notify_all();
+            gWaitCv.wait(guard, [] { return gWaitWoken || !gWaitArmed; });
+            const bool woken = gWaitWoken;
+            gWaitInBlock = false;
+            gWaitArmed = false;
+            gWaitEvent = nullptr;
+            gWaitWoken = false;
+            return woken ? THREAD_AWAKENED : THREAD_TIMED_OUT;
+        }
+        gWaitArmed = false;
+        gWaitEvent = nullptr;
+        if (gWaitWoken) {
+            gWaitWoken = false;
+            return THREAD_AWAKENED;
+        }
+    }
+    const uint64_t startAbs = mach_absolute_time();
+    if (ev == event_t(&gCpufreqHidPending)) {
+        if (deadline > startAbs) {
+            const uint64_t extraRaw = deadline - startAbs;
+            gAbsTime.fetch_add(extraRaw, std::memory_order_relaxed);
+            for (unsigned c = 0; c < 8; ++c)
+                gIdle[c].fetch_add(extraRaw, std::memory_order_relaxed);
+        }
+        return THREAD_TIMED_OUT;
+    }
+    if (gOnWaitBlock && ev == event_t(&gCpufreqHidArmed)) {
+        const size_t step = gSleepCalls++;
+        if (step >= gBusySchedule.size()) throw StopSampler{};
+        const std::array<uint32_t, 8> busy = gBusySchedule[step];
+        if (gOnWaitBlock(step, startAbs, deadline, busy)) {
+            return THREAD_AWAKENED;
+        }
+        const uint64_t remNs = deadline > startAbs ? nsForRaw(deadline - startAbs) : 0;
+        const uint64_t dtRaw = rawForNs(remNs);
+        gAbsTime.fetch_add(dtRaw, std::memory_order_relaxed);
+        for (unsigned c = 0; c < 8; ++c)
+            gIdle[c].fetch_add(dtRaw * (1000 - busy[c]) / 1000, std::memory_order_relaxed);
+        if (gOnSleepStep) gOnSleepStep(step);
+        return THREAD_TIMED_OUT;
+    }
+    const uint64_t remNs = deadline > startAbs ? nsForRaw(deadline - startAbs) : 0;
+    const unsigned ms = static_cast<unsigned>((remNs + 500000ull) / 1000000ull);
+    IOSleep(ms ? ms : 1u);
+    return THREAD_TIMED_OUT;
+}
 extern "C" IOLock *IOLockAlloc(void) {
     ++gLockAllocations;
     return gFailLockAllocation ? nullptr : new IOLock;
@@ -465,6 +585,25 @@ static void cleanup() {
     gAntiLmhBootArg = -1;
     gIdleL3SaveBootArg = -1;
     gPanelOffParkBootArg = -1;
+    gBrightSaveBootArg = -1;
+    gHidWakeBootArg = -1;
+    gHidBoostBootArg = -1;
+    gOnWaitBlock = nullptr;
+    gWaitEvent = nullptr;
+    gWaitDeadline = 0;
+    gWaitArmed = false;
+    gWaitWoken = false;
+    gWaitLiveBlocking = false;
+    gWaitInBlock = false;
+    gWaitBlockCalls = 0;
+    gWaitClearCalls = 0;
+    gWaitWakeupCalls = 0;
+    __atomic_store_n(&gHidWake, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&gCpufreqHidArmed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gCpufreqHidPending, 0ull, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 3; ++i) native_cpufreq_hid_wakes[i] = 0;
+    std::memset((void *)native_hid_input_events, 0, sizeof native_hid_input_events);
+    std::memset((void *)native_keyboard_hid_stats, 0, sizeof native_keyboard_hid_stats);
     armcpu_cpu_init_completed = 1;
     gRecCoreCalls.store(0u, std::memory_order_relaxed);
     gLastRecCoreMask.store(SHENG_CPU_MASK_ALL, std::memory_order_relaxed);
@@ -2827,6 +2966,183 @@ static int brightSavePolicyTest() {
     return 0;
 }
 
+static int hidWakeInterruptTest() {
+    auto setup = [&](int hidWakeArg) {
+        cleanup();
+        initSm8550Windows();
+        gHidWakeBootArg = hidWakeArg;
+        configure(4, 0, 0, 0, 95, 88);
+        sheng_power_mode = SHENG_PM_AUTO;
+        native_legacy_panel_off = 0;
+        native_external_display_active = 0;
+        sheng_thermal_pressure_level = 0;
+        sheng_system_sleeping = 0;
+        gHostGpuRenderActive.store(false, std::memory_order_relaxed);
+        gHostPrimeRole.store(2u, std::memory_order_relaxed);
+        sheng_gpu_busy_pm = 0u;
+        gIncrementSubmitOnSleep = false;
+        sheng_cpufreq_probe();
+    };
+
+    // 1. Idle 16/32 ms governor sleep wakes immediately on HID input at +4 ms and lifts P domains to full boost max.
+    setup(-1);
+    gBusySchedule.assign(2, {20, 20, 20, 20, 20, 20, 20, 20});
+    gSleepCalls = 0;
+    uint64_t earlyWakeDtNs = 0;
+    gOnWaitBlock = [&](size_t step, uint64_t startAbs, uint64_t deadlineAbs, std::array<uint32_t, 8> busy) -> bool {
+        if (step == 0) {
+            CHECK(deadlineAbs > startAbs);
+            const uint64_t partialRaw = rawForNs(4000000ull); // 4 ms (< 16 ms idle window)
+            gAbsTime.fetch_add(partialRaw, std::memory_order_relaxed);
+            for (unsigned c = 0; c < 8; ++c)
+                gIdle[c].fetch_add(partialRaw * (1000 - busy[c]) / 1000, std::memory_order_relaxed);
+            native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1;
+            sheng_cpufreq_note_hid(0u);
+            earlyWakeDtNs = nsForRaw(mach_absolute_time() - startAbs);
+            return true;
+        }
+        return false;
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    gOnWaitBlock = nullptr;
+    CHECK(earlyWakeDtNs == nsForRaw(rawForNs(4000000ull)));
+    CHECK(native_cpufreq_hid_wakes[0] == 1u);
+    CHECK(native_cpufreq_hid_wakes[1] == 1u);
+    std::string text = snapshot();
+    CHECK(field(lineFor(text, "version="), "touch_boost") == 1u);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200u);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2995200u);
+    // On step 1 (active=true during HID boost), waitForGovernorTick must NOT arm interruptible HID wake.
+    CHECK(gWaitBlockCalls == 1u);
+
+    // 2. Minimum 2 ms integration interval guard: HID input at +0.5 ms pads wait to >= 2.0 ms so busy_pm stays valid.
+    setup(-1);
+    gBusySchedule.assign(1, {100, 100, 100, 100, 100, 100, 100, 100});
+    gSleepCalls = 0;
+    gOnWaitBlock = [&](size_t step, uint64_t startAbs, uint64_t, std::array<uint32_t, 8> busy) -> bool {
+        (void)startAbs;
+        if (step == 0) {
+            const uint64_t partialRaw = rawForNs(500000ull); // 0.5 ms
+            gAbsTime.fetch_add(partialRaw, std::memory_order_relaxed);
+            for (unsigned c = 0; c < 8; ++c)
+                gIdle[c].fetch_add(partialRaw * (1000 - busy[c]) / 1000, std::memory_order_relaxed);
+            native_hid_input_events[6] = native_hid_input_events[6] + 1;
+            sheng_cpufreq_note_hid(1u);
+            return true;
+        }
+        return false;
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    gOnWaitBlock = nullptr;
+    text = snapshot();
+    CHECK(wideField(lineFor(text, "version="), "interval_ns") >= nsForRaw(rawForNs(2000000ull)));
+    CHECK(native_cpufreq_hid_wakes[1] == 1u);
+    CHECK(native_cpufreq_hid_wakes[2] >= 1490u && native_cpufreq_hid_wakes[2] <= 1600u);
+    CHECK(field(lineFor(text, "version="), "touch_boost") == 1u);
+
+    // 3. Boot-arg rollback cpufreq-hid-wake=0: never arms wait queue, note_hid is a no-op, uses plain IOSleep.
+    setup(0);
+    gBusySchedule.assign(2, {20, 20, 20, 20, 20, 20, 20, 20});
+    gSleepCalls = 0;
+    gOnSleepStep = [&](size_t step) {
+        if (step == 0) {
+            native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1;
+            sheng_cpufreq_note_hid(0u);
+        }
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    gOnSleepStep = nullptr;
+    CHECK(gWaitBlockCalls == 0u && gWaitWakeupCalls == 0u);
+    CHECK(native_cpufreq_hid_wakes[0] == 0u && native_cpufreq_hid_wakes[1] == 0u);
+
+    // 4. Non-arming guards: panelOff, active, HID_NONE, and gBoostMs==0 must use plain IOSleep without arming.
+    setup(-1);
+    auto dummyRead = [](void *) -> uint32_t { return 0u; };
+    gBusySchedule.assign(4, {20, 20, 20, 20, 20, 20, 20, 20});
+    gSleepCalls = 0;
+    CHECK(!waitForGovernorTick(true, false, SHENG_CPUFREQ_HID_FULL, 8, mach_absolute_time(), 0, dummyRead, nullptr));
+    CHECK(!waitForGovernorTick(false, true, SHENG_CPUFREQ_HID_FULL, 200, mach_absolute_time(), 0, dummyRead, nullptr));
+    CHECK(!waitForGovernorTick(false, false, SHENG_CPUFREQ_HID_NONE, 16, mach_absolute_time(), 0, dummyRead, nullptr));
+    const unsigned savedBoostMs = gBoostMs;
+    gBoostMs = 0;
+    CHECK(!waitForGovernorTick(false, false, SHENG_CPUFREQ_HID_FULL, 16, mach_absolute_time(), 0, dummyRead, nullptr));
+    gBoostMs = savedBoostMs;
+    CHECK(gWaitBlockCalls == 0u && gWaitClearCalls == 0u && gSleepCalls == 4u);
+
+    // 5. Sleep Dekker guard & quiesceForSleep wakeup: sleeping cancels wait without counting spurious HID wake.
+    setup(-1);
+    sheng_system_sleeping = 1;
+    CHECK(!waitForGovernorTick(false, false, SHENG_CPUFREQ_HID_FULL, 16, mach_absolute_time(), 0, dummyRead, nullptr));
+    CHECK(gWaitClearCalls == 1u && gWaitBlockCalls == 0u && native_cpufreq_hid_wakes[1] == 0u);
+    sheng_system_sleeping = 0;
+    __atomic_store_n(&gCpufreqHidArmed, 1u, __ATOMIC_SEQ_CST);
+    const size_t wakesBeforeQuiesce = gWaitWakeupCalls;
+    quiesceForSleep();
+    CHECK(gWaitWakeupCalls == wakesBeforeQuiesce + 1u);
+    __atomic_store_n(&gCpufreqHidArmed, 0u, __ATOMIC_SEQ_CST);
+
+    // 6. Real cross-thread wakeup via condition variable + Dekker barrier (verifies thread_wakeup unblocks live waiter).
+    setup(-1);
+    gWaitLiveBlocking = true;
+    const uint64_t tStart = mach_absolute_time();
+    std::atomic<bool> wakeResult{false};
+    std::thread waiter([&] {
+        wakeResult.store(
+            waitForGovernorTick(false, false, SHENG_CPUFREQ_HID_FULL, 32, tStart, 0, dummyRead, nullptr),
+            std::memory_order_release);
+    });
+    {
+        std::unique_lock<std::mutex> guard(gWaitMutex);
+        gWaitCv.wait(guard, [] { return gWaitInBlock; });
+    }
+    gAbsTime.fetch_add(rawForNs(3000000ull), std::memory_order_relaxed);
+    native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1;
+    sheng_cpufreq_note_hid(0u);
+    waiter.join();
+    gWaitLiveBlocking = false;
+    CHECK(wakeResult.load(std::memory_order_acquire));
+    CHECK(native_cpufreq_hid_wakes[0] == 1u && native_cpufreq_hid_wakes[1] == 1u);
+
+    // 7. cpufreq-hid-boost=0 isolation (touch [6] still boosts/wakes, keyboard/trackpad/buttons [0u] MUST NOT wake).
+    setup(-1);
+    cleanup();
+    initSm8550Windows();
+    gHidWakeBootArg = 1;
+    gHidBoostBootArg = 0;
+    configure(4, 0, 0, 0, 95, 88);
+    sheng_power_mode = SHENG_PM_AUTO;
+    native_legacy_panel_off = 0;
+    sheng_system_sleeping = 0;
+    sheng_cpufreq_probe();
+    __atomic_store_n(&gCpufreqHidArmed, 1u, __ATOMIC_SEQ_CST);
+    const size_t wakesBeforeKb = gWaitWakeupCalls;
+    native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1;
+    sheng_cpufreq_note_hid(0u);
+    CHECK(gWaitWakeupCalls == wakesBeforeKb && native_cpufreq_hid_wakes[0] == 0u &&
+          __atomic_load_n(&gCpufreqHidPending, __ATOMIC_SEQ_CST) == 0ull);
+    // Touchscreen event (is_touch=1) DOES still wake under cpufreq-hid-boost=0!
+    native_hid_input_events[6] = native_hid_input_events[6] + 1;
+    sheng_cpufreq_note_hid(1u);
+    CHECK(gWaitWakeupCalls == wakesBeforeKb + 1u && native_cpufreq_hid_wakes[0] == 1u &&
+          __atomic_load_n(&gCpufreqHidPending, __ATOMIC_SEQ_CST) != 0ull);
+    __atomic_store_n(&gCpufreqHidArmed, 0u, __ATOMIC_SEQ_CST);
+
+    // 8. Pre-block Dekker fallback: readHid() != armedHid cancels wait BEFORE thread_block (zero missed wake).
+    setup(-1);
+    uint32_t liveHid = 5u;
+    auto readLiveHid = [](void *ctx) -> uint32_t { return *static_cast<uint32_t *>(ctx); };
+    const uint64_t tDekker = mach_absolute_time();
+    gAbsTime.fetch_add(rawForNs(3000000ull), std::memory_order_relaxed);
+    CHECK(waitForGovernorTick(false, false, SHENG_CPUFREQ_HID_FULL, 32, tDekker, 4u, readLiveHid, &liveHid));
+    CHECK(gWaitClearCalls == 1u && gWaitBlockCalls == 0u && native_cpufreq_hid_wakes[1] == 1u);
+
+    cleanup();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -2855,6 +3171,7 @@ int main(int argc, char **argv) {
     else if (scenario == "bright-idle-l3") result = brightIdleL3Test();
     else if (scenario == "panel-off-park") result = panelOffParkTest();
     else if (scenario == "bright-save-policy") result = brightSavePolicyTest();
+    else if (scenario == "hid-wake-interrupt") result = hidWakeInterruptTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;
