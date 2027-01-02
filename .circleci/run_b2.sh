@@ -20,8 +20,9 @@ step_probe() {
 step_setup() {
   mkdir -p "$REPO_DIR/out_artifacts"
 
-  echo "=== Verify B2 overlay SHA-256 manifest ==="
+  echo "=== Verify B2 & Candidate 2 overlay SHA-256 manifests ==="
   shasum -a 256 -c "$REPO_DIR/patches/b2_overlay/SHA256SUMS" | tee "$REPO_DIR/out_artifacts/00_b2_patches.sha256"
+  shasum -a 256 -c "$REPO_DIR/patches/cand2_overlay/SHA256SUMS" | tee "$REPO_DIR/out_artifacts/00_cand2_patches.sha256"
 
   echo "=== Init board submodules & apply ShengUfs dual-boot unixnu patch ==="
   git submodule update --init --recursive
@@ -29,7 +30,7 @@ step_setup() {
   git -C drivers/ShengUfs apply "$REPO_DIR/patches/dualboot-shengufs-unixnu.patch"
 
   PIN_UNIXNU="114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197"
-  PIN_NM="2ff51c48d99817a3ae586108388e8a3af4cd219b"
+  PIN_NM="ec57ce5b9e57eba06d177687e16e5bde364b2ba6"
   PIN_UEFI="f8cd5789f33614fabee0901fbb512b050efbaa58"
 
   echo "=== Clone pinned UniXNU & uefi-sheng ==="
@@ -38,18 +39,31 @@ step_setup() {
   git -C "$REPO_DIR/UniXNU" checkout --force "$PIN_UNIXNU"
   git -C "$REPO_DIR/UniXNU" submodule update --init --recursive
 
+  echo "=== Apply verified UniXNU#486 (0005) & checkout NativeMetal#196 ($PIN_NM) ==="
+  SHA_UNIXNU486=$(awk '$2=="patches/cand2_overlay/0005-unixnu-pr486-nativemetal-cpp-compile.patch"{print $1}' "$REPO_DIR/patches/cand2_overlay/SHA256SUMS")
+  [ -n "$SHA_UNIXNU486" ] || { echo "FATAL: missing SHA for 0005 patch" >&2; exit 1; }
+  python3 "$REPO_DIR/tools/apply_verified_overlay.py" \
+    --repo "$REPO_DIR/UniXNU" \
+    --expect-base-sha "$PIN_UNIXNU" \
+    --patch "$REPO_DIR/patches/cand2_overlay/0005-unixnu-pr486-nativemetal-cpp-compile.patch=$SHA_UNIXNU486"
+  git -C "$REPO_DIR/UniXNU/drivers/NativeMetal" fetch origin "$PIN_NM"
+  git -C "$REPO_DIR/UniXNU/drivers/NativeMetal" checkout --force "$PIN_NM"
+  # Commit updated gitlink + build-native-metal-plugin.py locally so unixnu fetch/feeds.py preserves ec57ce5b!
+  git -C "$REPO_DIR/UniXNU" add scripts/build-native-metal-plugin.py drivers/NativeMetal
+  git -C "$REPO_DIR/UniXNU" -c user.name=ci -c user.email=ci@local commit -m "ci(cand2): pin NativeMetal#196 ec57ce5b + UniXNU#486"
+
   git clone --filter=blob:none https://github.com/UniXNU/uefi-sheng.git "$REPO_DIR/uefi-sheng"
   git -C "$REPO_DIR/uefi-sheng" checkout --force "$PIN_UEFI"
 
-  GOT_UNIXNU=$(git -C "$REPO_DIR/UniXNU" rev-parse HEAD)
+  GOT_UNIXNU_BASE=$(git -C "$REPO_DIR/UniXNU" rev-parse HEAD~1)
   GOT_NM=$(git -C "$REPO_DIR/UniXNU/drivers/NativeMetal" rev-parse HEAD)
   GOT_IRIS=$(git -C "$REPO_DIR/drivers/QcomIris" rev-parse HEAD)
   GOT_UEFI=$(git -C "$REPO_DIR/uefi-sheng" rev-parse HEAD)
-  echo "UniXNU=$GOT_UNIXNU"
+  echo "UniXNU_base=$GOT_UNIXNU_BASE"
   echo "NativeMetal=$GOT_NM"
   echo "QcomIris=$GOT_IRIS"
   echo "uefi-sheng=$GOT_UEFI"
-  [ "$GOT_UNIXNU" = "$PIN_UNIXNU" ] || { echo "FATAL: UniXNU SHA mismatch" >&2; exit 1; }
+  [ "$GOT_UNIXNU_BASE" = "$PIN_UNIXNU" ] || { echo "FATAL: UniXNU base SHA mismatch" >&2; exit 1; }
   [ "$GOT_NM" = "$PIN_NM" ] || { echo "FATAL: NativeMetal SHA mismatch" >&2; exit 1; }
   [ "$GOT_IRIS" = "3944d594347d39c4723e6fb41ac37018483e13e5" ] || { echo "FATAL: QcomIris SHA mismatch" >&2; exit 1; }
   [ "$GOT_UEFI" = "$PIN_UEFI" ] || { echo "FATAL: uefi-sheng SHA mismatch" >&2; exit 1; }
@@ -194,6 +208,10 @@ PY
 
 step_build() {
   cd "$REPO_DIR"
+  GOT_NM=$(git -C "$REPO_DIR/UniXNU/drivers/NativeMetal" rev-parse HEAD)
+  [ "$GOT_NM" = "ec57ce5b9e57eba06d177687e16e5bde364b2ba6" ] || { echo "FATAL: NativeMetal drifted to $GOT_NM before build!" >&2; exit 1; }
+  echo "=== [Cand2] Running NativeMetal#196 C++ ASan+UBSan host tests ==="
+  python3 "$REPO_DIR/UniXNU/drivers/NativeMetal/tools/run_cpp_tests.py"
   ./scripts/package.sh \
     --os macos-27 \
     --page-size 16k \
@@ -222,17 +240,17 @@ m = json.loads((stage / 'package.manifest.json').read_text(encoding='utf-8'))
 got_uuid = m.get('runtime', {}).get('data_volume_uuid')
 assert got_uuid == expected_uuid, f'UUID mismatch: {got_uuid} != {expected_uuid}'
 revs = m.get('revisions', {})
-assert revs.get('driver:NativeMetal') == '2ff51c48d99817a3ae586108388e8a3af4cd219b', revs
+assert revs.get('driver:NativeMetal') == 'ec57ce5b9e57eba06d177687e16e5bde364b2ba6', revs
 assert revs.get('driver:QcomIris') == '3944d594347d39c4723e6fb41ac37018483e13e5', revs
-print(f'MANIFEST_AUDIT=PASS uuid={got_uuid} nm={revs.get("driver:NativeMetal")[:10]} iris={revs.get("driver:QcomIris")[:10]}')
+print(f'CAND2_MANIFEST_AUDIT=PASS uuid={got_uuid} nm={revs.get("driver:NativeMetal")[:10]} iris={revs.get("driver:QcomIris")[:10]}')
 PY
 
   (cd "$STAGE" && shasum -a 256 boot-12gb.img payload.img package.manifest.json) | tee "$OUT/SHA256SUMS.txt"
   cp "$STAGE/package.manifest.json" "$OUT/package.manifest.json"
-  grep -E 'B2_V112_PROVENANCE_AUDIT|PASS|FAIL|host tests|Checks|total=' "$REPO_DIR/b2_build.log" | tail -n 120 > "$OUT/b2_audit_excerpt.txt" || true
+  grep -E 'CAND2_PROVENANCE_AUDIT|B2_V112_PROVENANCE_AUDIT|PASS|FAIL|host tests|Checks|total=|objc_NMV2BinaryArchiveCodec' "$REPO_DIR/b2_build.log" | tail -n 160 > "$OUT/cand2_audit_excerpt.txt" || true
 
-  tar -cf - -C "$STAGE" . | zstd -T0 -12 -o "$OUT/sheng-v112-b2-12gb.tar.zst"
-  shasum -a 256 "$OUT/sheng-v112-b2-12gb.tar.zst" | tee -a "$OUT/SHA256SUMS.txt"
+  tar -cf - -C "$STAGE" . | zstd -T0 -12 -o "$OUT/sheng-v112-resp-cand2-nm196-12gb.tar.zst"
+  shasum -a 256 "$OUT/sheng-v112-resp-cand2-nm196-12gb.tar.zst" | tee -a "$OUT/SHA256SUMS.txt"
   ls -lh "$STAGE" "$OUT"
 }
 
