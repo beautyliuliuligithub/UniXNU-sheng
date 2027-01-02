@@ -44,12 +44,13 @@ static void *exercise(void *arg) {
         assert(timing_report(copy, used, &got) == EOVERFLOW);
         assert(timing_report(copy, 1, &got) == EOVERFLOW);
         if (i == 0) {
-            assert(strstr(text, "fold_miss_order=18446744073709551615\n"));
+            assert(strstr(text, "immediate_edge=18446744073709551615\n"));
             assert(!strstr(text, "available=0"));
         } else if (i == 1) {
             assert(strstr(text, "[swap front] v=1 available=1 waits=0 "));
             assert(strstr(text, "[swap sched] v=1 available=1 desktop_promoted=0 "));
             assert(strstr(text, "[swap class] v=1 available=1 content=0 "));
+            assert(strstr(text, "[cursor defer] v=1 available=1 defer_us=0 "));
         } else {
             char prefix[64];
             snprintf(prefix, sizeof prefix, "waits=%llu ", (unsigned long long)start);
@@ -74,6 +75,8 @@ int main(void) {
     assert(strstr(text, "\n[swap class] v=1 available=1 content=1 bg_same=2 bg_change=3 off_noop=4 off_real=5 timed=6 "
                         "bypass=7 bypass_max_us=8 rej_order=9 rej_blank=10 rej_future=11 rej_other=12 rej_hide=13 "
                         "fold_miss_image=14 fold_miss_fence=15 fold_miss_order=16\n"));
+    assert(strstr(text, "\n[cursor defer] v=1 available=1 defer_us=1 armed=2 coalesced=3 fired=4 "
+                        "canceled_content=5 canceled_other=6 immediate_edge=7\n"));
     fputs(text, stdout);
     pthread_t a, b;
     assert(!pthread_create(&a, NULL, exercise, NULL));
@@ -83,10 +86,10 @@ int main(void) {
     extern _Thread_local uint64_t start;
     start = 1;
     assert(!timing_report(text, sizeof(text), &used));
-    assert(!strcmp(text, "[swap front] v=1 available=0\n[swap dpu] v=1 available=0\n[swap sched] v=1 available=0\n[swap class] v=1 available=0\n"));
+    assert(!strcmp(text, "[swap front] v=1 available=0\n[swap dpu] v=1 available=0\n[swap sched] v=1 available=0\n[swap class] v=1 available=0\n[cursor defer] v=1 available=0\n"));
 #else
     assert(!timing_report(text, sizeof(text), &used));
-    assert(!strcmp(text, "[swap front] v=1 available=0\n[swap dpu] v=1 available=0\n[swap sched] v=1 available=0\n[swap class] v=1 available=0\n"));
+    assert(!strcmp(text, "[swap front] v=1 available=0\n[swap dpu] v=1 available=0\n[swap sched] v=1 available=0\n[swap class] v=1 available=0\n[cursor defer] v=1 available=0\n"));
 #endif
 }
 '''
@@ -102,6 +105,7 @@ unsigned sheng_swap_snapshot_v1(uint64_t *v, unsigned n) { return fill(v, n, 37)
 unsigned sheng_dpu_snapshot_v1(uint64_t *v, unsigned n) { return fill(v, n, 43); }
 unsigned sheng_swap_sched_snapshot_v1(uint64_t *v, unsigned n) { return fill(v, n, 20); }
 unsigned sheng_swap_class_snapshot_v1(uint64_t *v, unsigned n) { return fill(v, n, 16); }
+unsigned sheng_cursor_defer_snapshot_v1(uint64_t *v, unsigned n) { return fill(v, n, 7); }
 unsigned sheng_dpu_owner_rejects_v1(uint64_t *v) {
     if (!v) return 0;
     *v = start == 0 || start == UINT64_MAX ? start : start + 20;

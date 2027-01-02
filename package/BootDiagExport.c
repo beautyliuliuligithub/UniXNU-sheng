@@ -1733,6 +1733,7 @@ extern unsigned sheng_dpu_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_
 extern unsigned sheng_swap_sched_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
 extern unsigned sheng_dpu_owner_rejects_v1(uint64_t *) __attribute__((weak_import));
 extern unsigned sheng_swap_class_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
+extern unsigned sheng_cursor_defer_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
 
 enum {
   TimingFront = 37,
@@ -1740,6 +1741,7 @@ enum {
   TimingSchedRaw = 20,
   TimingSched = 21,
   TimingClass = 16,
+  TimingCursorDefer = 7,
   TimingBuckets = 9,
   TimingCapacity = 5120
 };
@@ -1798,8 +1800,11 @@ static int timing_report(char *text, size_t cap, size_t *used) {
   static const char swap_class[] BDE_DC =
       "content\0bg_same\0bg_change\0off_noop\0off_real\0timed\0bypass\0bypass_max_us\0"
       "rej_order\0rej_blank\0rej_future\0rej_other\0rej_hide\0fold_miss_image\0fold_miss_fence\0fold_miss_order\0";
+  static const char cursor_defer[] BDE_DC =
+      "defer_us\0armed\0coalesced\0fired\0canceled_content\0canceled_other\0immediate_edge\0";
   uint64_t values[TimingDpu];
-  _Static_assert(TimingDpu >= TimingFront && TimingDpu >= TimingSched && TimingDpu >= TimingClass,
+  _Static_assert(TimingDpu >= TimingFront && TimingDpu >= TimingSched && TimingDpu >= TimingClass &&
+                     TimingDpu >= TimingCursorDefer,
                  "timing snapshot capacity");
   *used = 0;
   unsigned ready = sheng_swap_snapshot_v1 && sheng_swap_snapshot_v1(values, TimingFront) == 1;
@@ -1813,7 +1818,10 @@ static int timing_report(char *text, size_t cap, size_t *used) {
   error = timing_row(text, cap, used, "swap sched", sched, values, TimingSched, 0, ready);
   if (error) return error;
   ready = sheng_swap_class_snapshot_v1 && sheng_swap_class_snapshot_v1(values, TimingClass) == 1;
-  return timing_row(text, cap, used, "swap class", swap_class, values, TimingClass, 0, ready);
+  error = timing_row(text, cap, used, "swap class", swap_class, values, TimingClass, 0, ready);
+  if (error) return error;
+  ready = sheng_cursor_defer_snapshot_v1 && sheng_cursor_defer_snapshot_v1(values, TimingCursorDefer) == 1;
+  return timing_row(text, cap, used, "cursor defer", cursor_defer, values, TimingCursorDefer, 0, ready);
 }
 
 static int unixnu_swap_diag SYSCTL_HANDLER_ARGS {

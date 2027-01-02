@@ -2820,6 +2820,330 @@
             assert(!failed13);
             std::puts("PASS sched 13: background, layer-off, partial and empty content commute with cursor moves");
         }
+        // =========================================================================
+        // sched 14: Candidate C standalone-cursor pre-VBlank deferral
+        // =========================================================================
+        {
+            auto deferSnap = [] {
+                std::array<uint64_t, sheng_cursor_defer::Words> w{};
+                assert(sheng_cursor_defer_snapshot_v1(w.data(), w.size()) == 1);
+                return w;
+            };
+            // 14.0 Pure deadline math unit tests
+            {
+                bool armed = false;
+                uint64_t dl = 0, edge = 0;
+                const uint64_t p120 = 8333000ull, m1ms = 1000000ull;
+                // Disabled / missing anchor / invalid clock
+                assert(shengComputeCursorDeferDeadline(10000000ull, 10000000ull, p120, 0ull, &armed, &dl, &edge, 0) == 0 && !armed);
+                assert(shengComputeCursorDeferDeadline(10000000ull, 0ull, p120, m1ms, &armed, &dl, &edge, 0) == 0 && !armed);
+                assert(shengComputeCursorDeferDeadline(9000000ull, 10000000ull, p120, m1ms, &armed, &dl, &edge, 0) == 0 && !armed);
+                // Stale PLL anchor (> 16 periods)
+                assert(shengComputeCursorDeferDeadline(10000000ull + p120 * 17ull, 10000000ull, p120, m1ms, &armed, &dl, &edge, 0) == 0 && !armed);
+                // Fresh V0 + 100 us -> arms for V0 + 8333 - 1000 us
+                const uint64_t v0 = 100000000ull;
+                const uint64_t d0 = shengComputeCursorDeferDeadline(v0 + 100000ull, v0, p120, m1ms, &armed, &dl, &edge, 0);
+                assert(armed && d0 == v0 + p120 - m1ms && dl == d0 && edge == v0 + p120);
+                // Subsequent cursor arrival does NOT extend deadline
+                const uint64_t d1 = shengComputeCursorDeferDeadline(v0 + 3000000ull, v0, p120, m1ms, &armed, &dl, &edge, 0);
+                assert(armed && d1 == d0 && dl == d0);
+                // Reaching deadline clears armed and returns 0
+                assert(shengComputeCursorDeferDeadline(d0, v0, p120, m1ms, &armed, &dl, &edge, 0) == 0 && !armed);
+                // Already dispatched for this edge -> returns 0 in same cycle, arms in next cycle
+                assert(shengComputeCursorDeferDeadline(v0 + 200000ull, v0, p120, m1ms, &armed, &dl, &edge, v0 + p120) == 0 && !armed);
+                const uint64_t dNext = shengComputeCursorDeferDeadline(v0 + p120 + 200000ull, v0 + p120, p120, m1ms, &armed, &dl, &edge, v0 + p120);
+                assert(armed && dNext == v0 + 2 * p120 - m1ms);
+                armed = false; dl = 0; edge = 0;
+                // Already inside flush window -> immediate (0)
+                assert(shengComputeCursorDeferDeadline(v0 + p120 - 500000ull, v0, p120, m1ms, &armed, &dl, &edge, 0) == 0 && !armed);
+                // Clamping deferAbs > period/2 -> caps at period/2
+                const uint64_t dClamp = shengComputeCursorDeferDeadline(v0 + 100000ull, v0, p120, p120, &armed, &dl, &edge, 0);
+                assert(armed && dClamp == v0 + p120 - (p120 / 2ull));
+            }
+            // 14.1 Queue integration: B (deferUs=0) vs C (deferUs=1000)
+            sd.gopVsyncPll = true;
+            nanoseconds_to_absolutetime(8333000ull, &sd.vsyncInterval);
+            sd.measuredPeriod = sd.vsyncInterval;
+            // Prime clean visible desktop + cursor
+            ss.cursorDeferUs = 0;
+            {
+                auto p0 = sFrame(9, 200, &sFront, &sCursorA);
+                sSubmit(p0); sd.kickSwapQueue(); sTick(8333); sEmpty();
+            }
+            const uint64_t v0 = mach_absolute_time();
+            sd.vsyncPllAnchor = v0;
+            // (a) Candidate B (deferUs=0): lone cursor at V0+100us submits immediately
+            {
+                gNowUs += 100;
+                auto cB = sFrame(8, 210, nullptr, &sCursorA);
+                sSubmit(cB, true); sd.kickSwapQueue();
+                assert(sd.current == &cB && !ss.cursorDeferArmed);
+                sTick(8233); sEmpty();
+            }
+            // (b) Candidate C (deferUs=1000): lone cursor defers, second coalesces without extending,
+            // mid-period content cancels deferral & folds latest cursor into single DpuCombined VBlank!
+            ss.cursorDeferUs = 1000;
+            sheng_cursor_defer::set(sheng_cursor_defer::DeferUs, 1000);
+            {
+                const auto before = deferSnap();
+                const uint64_t c0 = mach_absolute_time();
+                sd.vsyncPllAnchor = c0;
+                gNowUs += 100;
+                auto m1 = sFrame(8, 220, nullptr, &sCursorA);
+                sSubmit(m1, true); sd.kickSwapQueue();
+                assert(!sd.current && !sd.latchRequest && ss.cursorDeferArmed && sd.latchTimer->armed);
+                const uint64_t armedDl = ss.cursorDeferDeadline;
+                assert(armedDl > mach_absolute_time());
+                // Unrelated re-kick with NO new cursor must NOT inflate Coalesced counter
+                sd.kickSwapQueue();
+                assert(deferSnap()[sheng_cursor_defer::Coalesced] == before[sheng_cursor_defer::Coalesced]);
+                // Second cursor coalesces WITHOUT extending deadline
+                gNowUs += 1400;
+                auto m2 = sFrame(8, 230, nullptr, &sCursorA);
+                sSubmit(m2, true); sd.kickSwapQueue();
+                assert(!sd.current && ss.cursorDeferArmed && sd.latchTimer->armed && ss.cursorDeferDeadline == armedDl);
+                // Content frame arrives at V0+3000us -> cancels deferral, promotes content, folds m2!
+                gNowUs += 1500;
+                auto d1 = sFrame(1, 0, &sBack, nullptr);
+                sSubmit(d1, false); sd.kickSwapQueue();
+                assert(!ss.cursorDeferArmed && sd.current == &d1 && sd.latchRequest == &d1);
+                assert(ss.pendingCursorFolded);
+                sTick(5333);
+                // Drain superseded m1 & m2 cleanly
+                for (unsigned n = 0; n < 8 && (sd.head || sd.latchRequest || ss.drainContinuationArmed); ++n) {
+                    if (ss.drainContinuationArmed) sd.latchTick();
+                    if (sd.latchRequest) sTick(8333);
+                    if (!sd.transferred && sd.head) sd.kickSwapQueue();
+                }
+                sEmpty();
+                assert(ss.slots[ss.shownSlots[0]].surface == &sBack);
+                assert(ss.curLayerState[3].geom.dx == 230);
+                const auto after = deferSnap();
+                assert(after[sheng_cursor_defer::Armed] == before[sheng_cursor_defer::Armed] + 1);
+                assert(after[sheng_cursor_defer::Coalesced] == before[sheng_cursor_defer::Coalesced] + 1);
+                assert(after[sheng_cursor_defer::CanceledContent] == before[sheng_cursor_defer::CanceledContent] + 1);
+            }
+            // (c) Standalone cursor only: timer fires at deadline (and even 100us early) -> immediate dispatch, no spin!
+            {
+                const auto before = deferSnap();
+                sd.vsyncPllAnchor = mach_absolute_time();
+                gNowUs += 200;
+                auto mSolo = sFrame(8, 240, nullptr, &sCursorA);
+                sSubmit(mSolo, true); sd.kickSwapQueue();
+                assert(!sd.current && ss.cursorDeferArmed && sd.latchTimer->armed);
+                // Simulate early timer fire (100us before deadline): must still submit immediately!
+                gNowUs += 7033;
+                sd.latchTick();
+                assert(!ss.cursorDeferArmed && !ss.cursorDeferForceImmediateOnce && sd.current == &mSolo && sd.latchRequest == &mSolo);
+                sTick(1100); sEmpty();
+                assert(ss.curLayerState[3].geom.dx == 240);
+                const auto after = deferSnap();
+                assert(after[sheng_cursor_defer::Fired] == before[sheng_cursor_defer::Fired] + 1);
+            }
+            // (d) Late hwVblankTick arrives before latchTimer -> cancels timer & dispatches immediately (no 2nd VBlank miss!)
+            {
+                const auto before = deferSnap();
+                sd.vsyncPllAnchor = mach_absolute_time();
+                gNowUs += 200;
+                auto mLate = sFrame(8, 250, nullptr, &sCursorA);
+                sSubmit(mLate, true); sd.kickSwapQueue();
+                assert(!sd.current && ss.cursorDeferArmed && sd.latchTimer->armed);
+                // Early hwVblankTick jitter BEFORE deadline must NOT prematurely cancel deferral
+                gNowUs += 1000;
+                sd.hwVblankTick();
+                assert(!sd.current && ss.cursorDeferArmed && sd.latchTimer->armed);
+                // Jump past deadline to VBlank without firing latchTimer first
+                gNowUs += 7133;
+                ++gB.fc; gB.ctlFlushReg = 0;
+                sd.hwVblankTick();
+                assert(!ss.cursorDeferArmed && sd.current == &mLate && sd.latchRequest == &mLate);
+                sTick(8333); sEmpty();
+                assert(ss.curLayerState[3].geom.dx == 250);
+                const auto after = deferSnap();
+                assert(after[sheng_cursor_defer::CanceledOther] >= before[sheng_cursor_defer::CanceledOther] + 1);
+            }
+            // (d2) Corner cases: cursorDeferForceImmediateOnce cleared on empty kick, wasArmed && !due accounts Fired,
+            //      reset/panelPowerOff/sleep/gopVsyncPll=false cancel cleanly, and cursorTurn=true with content behind.
+            {
+                // Force-immediate latched on empty queue must clear so next period still defers
+                ss.cursorDeferForceImmediateOnce = true;
+                sd.kickSwapQueue();
+                assert(!ss.cursorDeferForceImmediateOnce);
+                // wasArmed && !due (second cursor arrives past deadline before latchTimer IRQ) accounts Fired
+                const auto bExp = deferSnap();
+                sd.vsyncPllAnchor = mach_absolute_time();
+                gNowUs += 200;
+                auto mE1 = sFrame(8, 252, nullptr, &sCursorA);
+                sSubmit(mE1, true); sd.kickSwapQueue();
+                assert(ss.cursorDeferArmed && sd.latchTimer->armed);
+                gNowUs += 7400; // past deadline (8333 - 1000 = 7333)
+                auto mE2 = sFrame(8, 254, nullptr, &sCursorA);
+                sSubmit(mE2, true); sd.kickSwapQueue();
+                assert(!ss.cursorDeferArmed && sd.current != nullptr);
+                assert(deferSnap()[sheng_cursor_defer::Fired] == bExp[sheng_cursor_defer::Fired] + 1);
+                for (unsigned n = 0; n < 8 && (sd.head || sd.latchRequest || ss.drainContinuationArmed); ++n) {
+                    if (ss.drainContinuationArmed) sd.latchTick();
+                    if (sd.latchRequest) sTick(8333);
+                    if (!sd.transferred && sd.head) sd.kickSwapQueue();
+                }
+                sEmpty();
+                // panelPowerOff cancels armed cursor deferral (falls through to normal wake/submit path)
+                sd.vsyncPllAnchor = mach_absolute_time();
+                gNowUs += 200;
+                auto mPoff = sFrame(8, 256, nullptr, &sCursorA);
+                sSubmit(mPoff, true); sd.kickSwapQueue();
+                assert(ss.cursorDeferArmed && sd.latchTimer->armed);
+                sd.panelPowerOff = true;
+                sd.kickSwapQueue();
+                assert(!ss.cursorDeferArmed && (!sd.latchTimer->armed || sd.wakePollArmed || sd.latchRequest != nullptr));
+                sd.panelPowerOff = false;
+                sd.clear_up_swap_queue_gated();
+                sEmpty();
+                // clear_up_swap_queue_gated() while cursorDeferArmed cancels deferral AND timer cleanly
+                sd.vsyncPllAnchor = mach_absolute_time();
+                gNowUs += 200;
+                auto mClr = sFrame(8, 257, nullptr, &sCursorA);
+                sSubmit(mClr, true); sd.kickSwapQueue();
+                assert(ss.cursorDeferArmed && sd.latchTimer->armed);
+                sd.clear_up_swap_queue_gated();
+                assert(!ss.cursorDeferArmed && !sd.latchTimer->armed);
+                sEmpty();
+                // gopVsyncPll == false never defers even with cursorDeferUs == 1000
+                sd.gopVsyncPll = false;
+                sd.vsyncPllAnchor = mach_absolute_time();
+                gNowUs += 200;
+                auto mNoPll = sFrame(8, 258, nullptr, &sCursorA);
+                sSubmit(mNoPll, true); sd.kickSwapQueue();
+                assert(!ss.cursorDeferArmed && sd.current == &mNoPll);
+                sTick(8333); sEmpty();
+                sd.gopVsyncPll = true;
+                // cursorTurn == true while cursor deferred + content arrives: deferral cancels, no hang!
+                sd.vsyncPllAnchor = mach_absolute_time();
+                gNowUs += 200;
+                ss.cursorTurn = true;
+                auto mTurn = sFrame(8, 259, nullptr, &sCursorA);
+                sSubmit(mTurn, true); sd.kickSwapQueue();
+                assert(ss.cursorDeferArmed);
+                gNowUs += 1000;
+                auto dTurn = sFrame(1, 0, &sFront, nullptr);
+                sSubmit(dTurn, false); sd.kickSwapQueue();
+                assert(!ss.cursorDeferArmed && sd.current != nullptr);
+                for (unsigned n = 0; n < 8 && (sd.head || sd.latchRequest || ss.drainContinuationArmed); ++n) {
+                    if (ss.drainContinuationArmed) sd.latchTick();
+                    if (sd.latchRequest) sTick(8333);
+                    if (!sd.transferred && sd.head) sd.kickSwapQueue();
+                }
+                sEmpty();
+                ss.cursorTurn = false;
+            }
+            // (e) Barriers (hide, show-after-hide, cursor image change) NEVER defer and cancel armed deferral
+            {
+                sd.vsyncPllAnchor = mach_absolute_time();
+                gNowUs += 100;
+                auto mPre = sFrame(8, 260, nullptr, &sCursorA);
+                sSubmit(mPre, true); sd.kickSwapQueue();
+                assert(!sd.current && ss.cursorDeferArmed);
+                // Hide arrives -> cancels deferral immediately and submits hide
+                gNowUs += 100;
+                OSObject *im[4] = {}; uint32_t sr[4][4] = {}, dr[4][4] = {};
+                auto h = makeMlReq(im, sr, dr, 8, 0, 0, 1024, 768);
+                sSubmit(h, true); sd.kickSwapQueue();
+                assert(!ss.cursorDeferArmed && sd.current == &h);
+                sTick(8133);
+                for (unsigned n = 0; n < 8 && (sd.head || sd.latchRequest || ss.drainContinuationArmed); ++n) {
+                    if (ss.drainContinuationArmed) sd.latchTick();
+                    if (sd.latchRequest) sTick(8333);
+                    if (!sd.transferred && sd.head) sd.kickSwapQueue();
+                }
+                sEmpty();
+                assert(!ss.curLayerState[3].active);
+                // Show-after-hide NEVER defers
+                sd.vsyncPllAnchor = mach_absolute_time();
+                gNowUs += 100;
+                auto s1 = sFrame(8, 270, nullptr, &sCursorA);
+                sSubmit(s1, true); sd.kickSwapQueue();
+                assert(!ss.cursorDeferArmed && sd.current == &s1);
+                sTick(8233); sEmpty();
+                // Cursor image change (&sCursorB) NEVER defers
+                sd.vsyncPllAnchor = mach_absolute_time();
+                gNowUs += 100;
+                auto img = sFrame(8, 270, nullptr, &sCursorB);
+                sSubmit(img, true); sd.kickSwapQueue();
+                assert(!ss.cursorDeferArmed && sd.current == &img);
+                sTick(8233); sEmpty();
+                // Restore &sCursorA for next subtest
+                auto imgA = sFrame(8, 270, nullptr, &sCursorA);
+                sSubmit(imgA, true); sd.kickSwapQueue(); sTick(8333); sEmpty();
+            }
+            // (f) Stale PLL anchor / schedEnabled=false NEVER defer
+            {
+                // Stale PLL anchor (> 16 periods)
+                sd.vsyncPllAnchor = mach_absolute_time();
+                gNowUs += 8333u * 18u;
+                auto mStale = sFrame(8, 280, nullptr, &sCursorA);
+                sSubmit(mStale, true); sd.kickSwapQueue();
+                assert(!ss.cursorDeferArmed && sd.current == &mStale);
+                sTick(8333); sEmpty();
+                // schedEnabled=false (exact Baseline A)
+                ss.schedEnabled = false;
+                sd.vsyncPllAnchor = mach_absolute_time();
+                gNowUs += 100;
+                auto mNoSched = sFrame(8, 290, nullptr, &sCursorA);
+                sSubmit(mNoSched, true); sd.kickSwapQueue();
+                assert(!ss.cursorDeferArmed && sd.current == &mNoSched);
+                sTick(8333); sEmpty();
+                ss.schedEnabled = true;
+            }
+            // (g) Candidate B vs C head-to-head simulation: lone cursor at V+100us, content at V+3000us
+            auto runDeferSim = [&](uint32_t deferUs) {
+                ss.cursorDeferUs = deferUs;
+                ss.cursorDeferArmed = false;
+                ss.cursorDeferDispatchedEdge = 0;
+                ss.cursorDeferForceImmediateOnce = false;
+                uint64_t maxLatUs = 0;
+                unsigned contentDone = 0;
+                for (unsigned f = 0; f < 60; ++f) {
+                    sd.vsyncPllAnchor = mach_absolute_time();
+                    // Standalone cursor arrives at V + 100 us
+                    gNowUs += 100;
+                    auto mc = sFrame(8, 100 + (f % 60), nullptr, &sCursorA);
+                    sSubmit(mc, true); sd.kickSwapQueue();
+                    // Content arrives at V + 3000 us
+                    gNowUs += 2900;
+                    const uint64_t cSubUs = gNowUs;
+                    auto dc = sFrame(1, 0, (f & 1) ? &sFront : &sBack, nullptr);
+                    sSubmit(dc, false); sd.kickSwapQueue();
+                    // Finish this VBlank (V + 8333 us)
+                    sTick(5333);
+                    uint64_t latUs = gNowUs - cSubUs;
+                    if (sd.head || sd.latchRequest || ss.drainContinuationArmed) {
+                        for (unsigned n = 0; n < 8 && (sd.head || sd.latchRequest || ss.drainContinuationArmed); ++n) {
+                            if (ss.drainContinuationArmed) sd.latchTick();
+                            if (sd.latchRequest) {
+                                sTick(8333);
+                                latUs = gNowUs - cSubUs;
+                            }
+                            if (!sd.transferred && sd.head) sd.kickSwapQueue();
+                        }
+                    }
+                    sEmpty();
+                    ++contentDone;
+                    if (latUs > maxLatUs) maxLatUs = latUs;
+                }
+                return std::pair<unsigned, uint64_t>{contentDone, maxLatUs};
+            };
+            const auto simB = runDeferSim(0);
+            const auto simC = runDeferSim(1000);
+            std::printf("     sched 14 sim B (defer=0):    content=%u/60 max_content_lat=%llu us\n",
+                        simB.first, (unsigned long long)simB.second);
+            std::printf("     sched 14 sim C (defer=1000): content=%u/60 max_content_lat=%llu us\n",
+                        simC.first, (unsigned long long)simC.second);
+            assert(simB.first == 60 && simB.second >= 13000ull); // B pushed content to 2nd VBlank (~13,666 us)
+            assert(simC.first == 60 && simC.second <= 6000ull);  // C folded into 1st VBlank (~5,333 us)
+            ss.cursorDeferUs = 0;
+            sd.gopVsyncPll = false;
+            std::puts("PASS sched 14: Candidate C standalone cursor pre-vblank deferral (A/B/C parity, fold, coalesce, barriers, late vblank)");
+        }
         sd.stopQueue();
         for (auto *mem : {&sVidA, &sVidB, &sNewA, &sNewB})
             assert(!mem->prepared && mem->prepareCount == mem->completeCount && mem->retains == 1);

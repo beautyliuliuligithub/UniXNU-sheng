@@ -1247,6 +1247,7 @@
             mlUnlock(st);
         }
         if (!anySup) return false;
+        shengCancelCursorDefer(sheng_cursor_defer::CanceledOther);
 
         if (snapshotPin.active() || snapshotPin.hasDeferredRetire()) {
             ml->pinDeferredDrain = true;
@@ -1317,8 +1318,32 @@
         return false;
     }
 
+    void shengCancelCursorDefer(unsigned reasonCounter, bool cancelTimer = true) {
+        if (!ml) return;
+        ml->cursorDeferForceImmediateOnce = false;
+        if (!ml->cursorDeferArmed) return;
+        ml->cursorDeferArmed = false;
+        ml->cursorDeferDeadline = 0;
+        ml->cursorDeferTargetEdge = 0;
+        ml->cursorDeferLastTail = nullptr;
+        ml->cursorDeferLastCount = 0;
+        sheng_cursor_defer::add(reasonCounter);
+        if (cancelTimer && latchTimer && !latchRequest && !wakePollArmed && !ml->drainContinuationArmed) {
+            latchTimer->cancelTimeout();
+        }
+    }
+
     void shengArmContinuationTimer() {
         if (!ml || latchRequest || wakePollArmed) return;
+        ml->cursorDeferForceImmediateOnce = false;
+        if (ml->cursorDeferArmed) {
+            ml->cursorDeferArmed = false;
+            ml->cursorDeferDeadline = 0;
+            ml->cursorDeferTargetEdge = 0;
+            ml->cursorDeferLastTail = nullptr;
+            ml->cursorDeferLastCount = 0;
+            sheng_cursor_defer::add(sheng_cursor_defer::CanceledOther);
+        }
         ml->drainContinuationArmed = true;
         if (latchTimer) latchTimer->setTimeoutUS(50);
     }
@@ -1710,6 +1735,117 @@
         return pick;
     }
 
+    // Candidate C: defer a lone, untimed pure-cursor position move until `cursorDeferUs`
+    // before the next predicted hardware VBlank edge so content frames arriving mid-period
+    // fold the cursor into a single VBlank (DpuCombined) instead of being pushed out by 1 frame.
+    // Returns true when the swap is deferred on latchTimer; false to dispatch immediately.
+    bool shengTryDeferStandaloneCursor(const ShengPick &pick) {
+#if SHENG_DPU9_SCHED_MACOS_QUEUE
+        if (!ml || !ml->schedEnabled || !ml->cursorDeferUs || !latchTimer) {
+            shengCancelCursorDefer(sheng_cursor_defer::CanceledOther);
+            return false;
+        }
+        if (ml->cursorDeferForceImmediateOnce) {
+            ml->cursorDeferForceImmediateOnce = false;
+            shengCancelCursorDefer(sheng_cursor_defer::CanceledOther);
+            return false;
+        }
+        if (directBoot || ml->needsWakeFrame || systemSleepingNow() ||
+            panelPowerOff || standbyRequested || ml->planCapacityDegraded ||
+            latchRequest || ml->activeRequest || fenceFor || stagedRequest ||
+            wakePollArmed || ml->drainContinuationArmed ||
+            snapshotPin.active() || snapshotPin.hasDeferredRetire()) {
+            shengCancelCursorDefer(sheng_cursor_defer::CanceledOther);
+            return false;
+        }
+        if (!pick.request || pick.promotedDesktop || pick.competingPair ||
+            pick.promotedPredecessor || pick.promotedChronoCursor) {
+            shengCancelCursorDefer(sheng_cursor_defer::CanceledContent);
+            return false;
+        }
+        bool standalonePureCursorQueue = false;
+        bool hasNonCursorBehind = false;
+        const void *tailReq = nullptr;
+        uint32_t queueCount = 0;
+        {
+            const IOInterruptState st = mlLock();
+            const ShengQueueSnap q = shengValidateQueueLocked();
+            if (q.valid && q.count >= 1u && q.nodes[0] == pick.request) {
+                const ValidatedPlan *hp = shengPlanLocked(q.nodes[0]);
+                if (hp && hp->cursorActiveEpoch != 0u && shengPureCursorMoveLocked(*hp)) {
+                    standalonePureCursorQueue = true;
+                    tailReq = q.nodes[q.count - 1u];
+                    queueCount = q.count;
+                    for (unsigned i = 1u; i < q.count; ++i) {
+                        const ValidatedPlan *tp = shengPlanLocked(q.nodes[i]);
+                        if (!tp || !shengUntimedActivePureCursorLocked(*tp) ||
+                            tp->cursorActiveEpoch != hp->cursorActiveEpoch) {
+                            standalonePureCursorQueue = false;
+                            hasNonCursorBehind = true;
+                            break;
+                        }
+                    }
+                } else {
+                    hasNonCursorBehind = true;
+                }
+            }
+            mlUnlock(st);
+        }
+        if (!standalonePureCursorQueue) {
+            shengCancelCursorDefer(hasNonCursorBehind ? sheng_cursor_defer::CanceledContent
+                                                      : sheng_cursor_defer::CanceledOther);
+            return false;
+        }
+        const uint64_t effPeriod = measuredPeriod ? measuredPeriod : vsyncInterval;
+        if (!gopVsyncPll || !effPeriod || !vsyncPllAnchor) {
+            shengCancelCursorDefer(sheng_cursor_defer::CanceledOther);
+            return false;
+        }
+        uint64_t deferAbs = 0;
+        nanoseconds_to_absolutetime((uint64_t)ml->cursorDeferUs * 1000ull, &deferAbs);
+        const uint64_t now = mach_absolute_time();
+        const bool wasArmed = ml->cursorDeferArmed;
+        const uint64_t prevTargetEdge = ml->cursorDeferTargetEdge;
+        const uint64_t due = shengComputeCursorDeferDeadline(
+            now, vsyncPllAnchor, effPeriod, deferAbs,
+            &ml->cursorDeferArmed, &ml->cursorDeferDeadline,
+            &ml->cursorDeferTargetEdge, ml->cursorDeferDispatchedEdge);
+        if (!due) {
+            if (wasArmed) {
+                ml->cursorDeferDispatchedEdge = prevTargetEdge;
+                ml->cursorDeferDeadline = 0;
+                ml->cursorDeferTargetEdge = 0;
+                ml->cursorDeferLastTail = nullptr;
+                ml->cursorDeferLastCount = 0;
+                sheng_cursor_defer::add(sheng_cursor_defer::Fired);
+                if (!latchRequest && !wakePollArmed && !ml->drainContinuationArmed) {
+                    latchTimer->cancelTimeout();
+                }
+            } else if (now >= vsyncPllAnchor && (now - vsyncPllAnchor) <= effPeriod * 16ull) {
+                sheng_cursor_defer::add(sheng_cursor_defer::ImmediateEdge);
+            }
+            return false;
+        }
+        if (wasArmed) {
+            if (tailReq != ml->cursorDeferLastTail || queueCount != ml->cursorDeferLastCount) {
+                sheng_cursor_defer::add(sheng_cursor_defer::Coalesced);
+                ml->cursorDeferLastTail = tailReq;
+                ml->cursorDeferLastCount = queueCount;
+            }
+        } else {
+            ml->cursorDeferLastTail = tailReq;
+            ml->cursorDeferLastCount = queueCount;
+            sheng_cursor_defer::add(sheng_cursor_defer::Armed);
+            latchTimer->wakeAtTime(due);
+            if (gopHwVblank && &sheng_dpu_vblank_arm) sheng_dpu_vblank_arm(true);
+        }
+        return true;
+#else
+        (void)pick;
+        return false;
+#endif
+    }
+
     void shengResetSchedOnCancelLocked() {
         if (!ml) return;
         ++ml->cancelGen;
@@ -1738,6 +1874,13 @@
         ml->fenceIdentityValid = false;
         ml->fenceRecoveryEpoch = 0u;
         ml->drainContinuationArmed = false;
+        ml->cursorDeferArmed = false;
+        ml->cursorDeferDeadline = 0;
+        ml->cursorDeferTargetEdge = 0;
+        ml->cursorDeferDispatchedEdge = 0;
+        ml->cursorDeferLastTail = nullptr;
+        ml->cursorDeferLastCount = 0;
+        ml->cursorDeferForceImmediateOnce = false;
         ml->pinDeferredDrain = false;
         ml->planCapacityDegraded = false;
         ml->cursorTurn = false;

@@ -428,6 +428,7 @@ extern unsigned sheng_dpu_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_
 extern unsigned sheng_swap_sched_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
 extern unsigned sheng_dpu_owner_rejects_v1(uint64_t *) __attribute__((weak_import));
 extern unsigned sheng_swap_class_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
+extern unsigned sheng_cursor_defer_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recovery_fault[5] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recover_trace[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_vm_fail[4] __attribute__((weak_import));
