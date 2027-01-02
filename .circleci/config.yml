@@ -41,7 +41,7 @@ jobs:
           command: bash .circleci/run_b2.sh pack
       - store_artifacts:
           path: out_artifacts
-          destination: b2
+          destination: cand1
 
 workflows:
   sheng-v112-b2-workflow:

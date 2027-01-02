@@ -320,6 +320,12 @@ if [ -f "$DEVICE/patches/b2_overlay/qcomdwc3_sleep_v5.patch" ] && [ -f "$DEVICE/
     python3 "$DEVICE/scripts/check-power-policy-host.py"
     python3 "$DEVICE/scripts/check-battery-host.py"
     python3 "$DEVICE/scripts/check-sheng-dp-host.py"
+    echo "=== [Cand1] Running Apple Clang ASan+UBSan responsiveness host tests (full DPU9 + standby.py + swap-diag + GPU wake + CPU HID wake) ==="
+    grep -q "sheng_gpu_note_submit" "$ROOT/drivers/Adreno740/NativeAdrenoPublish.cpp" || { echo "FATAL: Adreno740 0001 hook missing before build!" >&2; exit 1; }
+    python3 "$DEVICE/scripts/check-swap-diag-host.py" --unixnu "$ROOT"
+    python3 "$DEVICE/scripts/check-gpu-dcvs-policy-host.py"
+    python3 "$DEVICE/scripts/check-cpufreq-snapshot-host.py"
+    python3 "$DEVICE/scripts/check-sheng-dpu9-frontend-host.py" --gop "$ROOT/drivers/GopFramebuffer"
   fi
 fi
 
@@ -394,15 +400,17 @@ import hashlib, pathlib, sys, zlib
 work = pathlib.Path(sys.argv[1])
 nm = set(pathlib.Path(sys.argv[2]).read_text().splitlines())
 kbytes = (work / 'kernel/kernel.macho').read_bytes()
-for sym in ('_sheng_usb_sleep_quiescing', '_sheng_video_sleep_quiesce', '_qcom_dwc3_sleep_quiesce'):
-    assert sym in nm, f'B2 kernel missing deep-sleep symbol: {sym}'
-for s in (b'native-ufs-partition=unixnu', b'dp-always-reg', b'sheng_ext_display_publish_dt'):
-    assert s in kbytes, f'B2 kernel missing {s!r}'
+for sym in ('_sheng_usb_sleep_quiescing', '_sheng_video_sleep_quiesce', '_qcom_dwc3_sleep_quiesce',
+            '_sheng_cursor_defer_snapshot_v1', '_sheng_gpu_note_submit', '_sheng_cpufreq_note_hid'):
+    assert sym in nm, f'Cand1 kernel missing required symbol: {sym}'
+for s in (b'native-ufs-partition=unixnu', b'dp-always-reg', b'sheng_ext_display_publish_dt',
+          b'dpu-cursor-defer-us', b'gpu-dcvs-submit-wake', b'gpu-dcvs-wake-level', b'cpufreq-hid-wake'):
+    assert s in kbytes, f'Cand1 kernel missing {s!r}'
 pdata = (work / 'payload/payload.img').read_bytes()
 idx = pdata.find(b'NGPUADD2')
 assert idx >= 0, 'NGPUADD2 missing from payload.img'
 ga = pdata[idx : idx + 32 * 1024 * 1024]
-pos, saw_155, saw_134 = 0, False, False
+pos, saw_155, saw_134, saw_196 = 0, False, False, False
 while True:
     z = ga.find(b'\x78\xda', pos)
     if z < 0: break
@@ -410,11 +418,12 @@ while True:
         dec = zlib.decompressobj().decompress(ga[z:])
         if b'NATIVE_METAL_DISABLE_CS_TEX_UCHE' in dec: saw_155 = True
         if b'NM_AIR_CS_NOSALU' in dec: saw_134 = True
+        if b'NMV2CounterSampleBuffer' in dec: saw_196 = True
     except Exception:
         pass
     pos = z + 2
-assert saw_155 and not saw_134, f'NativeMetal mismatch: 155={saw_155} 134={saw_134}'
+assert saw_155 and not saw_134 and not saw_196, f'Cand1 NativeMetal isolation mismatch: 155={saw_155} 134={saw_134} 196={saw_196}'
 assert b'keymint.mbn' in ga and b'fpcsheng.mbn' in ga, 'Touch ID TAs missing from NGPUADD2!'
-print('B2_V112_PROVENANCE_AUDIT=PASS', 'kernel_sha256=' + hashlib.sha256(kbytes).hexdigest())
+print('CAND1_PROVENANCE_AUDIT=PASS', 'kernel_sha256=' + hashlib.sha256(kbytes).hexdigest())
 PY
 fi

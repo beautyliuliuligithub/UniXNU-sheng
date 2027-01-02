@@ -20,8 +20,9 @@ step_probe() {
 step_setup() {
   mkdir -p "$REPO_DIR/out_artifacts"
 
-  echo "=== Verify B2 overlay SHA-256 manifest ==="
+  echo "=== Verify B2 & Candidate 1 overlay SHA-256 manifests ==="
   shasum -a 256 -c "$REPO_DIR/patches/b2_overlay/SHA256SUMS" | tee "$REPO_DIR/out_artifacts/00_b2_patches.sha256"
+  shasum -a 256 -c "$REPO_DIR/patches/resp_overlay/SHA256SUMS" | tee "$REPO_DIR/out_artifacts/00_cand1_patches.sha256"
 
   echo "=== Init board submodules & apply ShengUfs dual-boot unixnu patch ==="
   git submodule update --init --recursive
@@ -53,6 +54,15 @@ step_setup() {
   [ "$GOT_NM" = "$PIN_NM" ] || { echo "FATAL: NativeMetal SHA mismatch" >&2; exit 1; }
   [ "$GOT_IRIS" = "3944d594347d39c4723e6fb41ac37018483e13e5" ] || { echo "FATAL: QcomIris SHA mismatch" >&2; exit 1; }
   [ "$GOT_UEFI" = "$PIN_UEFI" ] || { echo "FATAL: uefi-sheng SHA mismatch" >&2; exit 1; }
+
+  echo "=== Apply verified Candidate 1 Adreno740 submit-wake hook patch ==="
+  SHA_ADRENO_PATCH=$(awk '$2=="patches/resp_overlay/0001-adreno740-gpu-submit-wake-hook.patch"{print $1}' "$REPO_DIR/patches/resp_overlay/SHA256SUMS")
+  [ -n "$SHA_ADRENO_PATCH" ] || { echo "FATAL: missing SHA for 0001-adreno740-gpu-submit-wake-hook.patch" >&2; exit 1; }
+  python3 "$REPO_DIR/tools/apply_verified_overlay.py" \
+    --repo "$REPO_DIR/UniXNU/drivers/Adreno740" \
+    --expect-base-sha 9bf9160945029173f2c64a688f8caed8d74927c5 \
+    --patch "$REPO_DIR/patches/resp_overlay/0001-adreno740-gpu-submit-wake-hook.patch=$SHA_ADRENO_PATCH"
+  grep -q "sheng_gpu_note_submit" "$REPO_DIR/UniXNU/drivers/Adreno740/NativeAdrenoPublish.cpp" || { echo "FATAL: 0001 hook missing after apply" >&2; exit 1; }
 
   echo "=== Install missing Homebrew build tools (without downgrading preinstalled formulas) ==="
   export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
@@ -229,10 +239,10 @@ PY
 
   (cd "$STAGE" && shasum -a 256 boot-12gb.img payload.img package.manifest.json) | tee "$OUT/SHA256SUMS.txt"
   cp "$STAGE/package.manifest.json" "$OUT/package.manifest.json"
-  grep -E 'B2_V112_PROVENANCE_AUDIT|PASS|FAIL|host tests|Checks|total=' "$REPO_DIR/b2_build.log" | tail -n 120 > "$OUT/b2_audit_excerpt.txt" || true
+  grep -E 'CAND1_PROVENANCE_AUDIT|B2_V112_PROVENANCE_AUDIT|PASS|FAIL|host tests|Checks|total=' "$REPO_DIR/b2_build.log" | tail -n 160 > "$OUT/cand1_audit_excerpt.txt" || true
 
-  tar -cf - -C "$STAGE" . | zstd -T0 -12 -o "$OUT/sheng-v112-b2-12gb.tar.zst"
-  shasum -a 256 "$OUT/sheng-v112-b2-12gb.tar.zst" | tee -a "$OUT/SHA256SUMS.txt"
+  tar -cf - -C "$STAGE" . | zstd -T0 -12 -o "$OUT/sheng-v112-resp-cand1-12gb.tar.zst"
+  shasum -a 256 "$OUT/sheng-v112-resp-cand1-12gb.tar.zst" | tee -a "$OUT/SHA256SUMS.txt"
   ls -lh "$STAGE" "$OUT"
 }
 

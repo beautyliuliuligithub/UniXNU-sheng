@@ -1,0 +1,21 @@
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index b245a66..b406138 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -34,6 +34,7 @@
+ extern "C" void proc_selfname(char *, int);
+ extern "C" int proc_selfpid(void);
+ extern "C" void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));
++extern "C" void sheng_gpu_note_submit(void) __attribute__((weak_import));
+ /* Submission callers hold g.lock. Keep the first failures outside the rolling
+  * trace so a later snapshot still identifies the rejected IB. */
+ extern "C" {
+@@ -1415,6 +1416,8 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
+            !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&
+            &sheng_sched_note_gpu_client_thread)
+             sheng_sched_note_gpu_client_thread();
++        if(is_submit && !status && !connection->kernel_ && &sheng_gpu_note_submit)
++            sheng_gpu_note_submit();
+         const bool taken=offered && !pages.held();
+         NativeAdrenoMemory::discardSystem(&pages);
+         if(freed.held()) {native_adreno_freed_outside=native_adreno_freed_outside+1;NativeAdrenoMemory::discardSystem(&freed);}
